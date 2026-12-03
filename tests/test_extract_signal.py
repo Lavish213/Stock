@@ -47,11 +47,39 @@ def test_time_phrase_does_not_leak_into_options_side_without_ticker():
     assert r["ticker"] is None
 
 
+def _month_day_year(d):
+    return d.strftime("%b ") + str(d.day) + d.strftime(" %Y")
+
+
 def test_expiry_too_far_out_is_dropped():
     # Multi-tab date-picker OCR noise (or a genuine LEAPS mention) beyond the
     # ~45-day weekly-alert pattern should not resolve to a confident expiry.
-    r = parse_text("AAPL $190 calls exp Dec 19 2026")
+    # Relative to today: the original fixed "Dec 19 2026" became a valid
+    # near-term date once the calendar caught up with it.
+    from datetime import date, timedelta
+    far = date.today() + timedelta(days=120)
+    r = parse_text(f"AAPL $190 calls exp {_month_day_year(far)}")
     assert r["expiry"] is None or r["ticker"] != "AAPL"
+
+
+def test_explicit_year_is_not_replaced_by_this_years_weekly():
+    # Regression: the month-name parser dropped the year, so a LEAPS alert
+    # a year out ("Dec 17 2027" read on 2026-12-03) resolved to this year's
+    # Dec 18 weekly - a confident, wrong contract inside the 45-day window.
+    from datetime import date, timedelta
+    near = date.today() + timedelta(days=14)
+    year_out = near.replace(year=near.year + 1) if not (near.month == 2 and near.day == 29) else near + timedelta(days=365)
+    for text in (f"AAPL $190 calls exp {_month_day_year(year_out)}",
+                 f"AAPL $190 calls exp {year_out.strftime('%b')} {year_out.day}, {year_out.year}"):
+        assert parse_text(text)["expiry"] is None, text
+
+
+def test_explicit_current_year_near_term_expiry_is_kept():
+    from datetime import date, timedelta
+    near = date.today() + timedelta(days=14)
+    r = parse_text(f"AAPL $190 calls exp {_month_day_year(near)}")
+    assert r["expiry"] is not None
+    assert 0 <= (date.fromisoformat(r["expiry"]) - near).days <= 6  # nudged to that week's Friday
 
 
 def test_hedge_language_lowers_options_confidence():

@@ -173,14 +173,23 @@ def _find_all_dates(text: str, year: int) -> List[Tuple[date, int]]:
     # are \w), so "May 1st" was silently unparsed before this. Only month
     # names in MONTHS pass through below, so this doesn't turn arbitrary
     # word+digit pairs ("SPY190") into fake dates.
-    for m in re.finditer(r"\b([A-Za-z]{3,9})\s*(\d{1,2})(?:st|nd|rd|th)?\b", text, re.I):
+    #
+    # An explicit year ("Dec 17 2027", "Dec 17, 2027") is honoured exactly
+    # like the numeric and ISO paths do: it is never replaced by the current
+    # year or rolled. Ignoring it read a year-out LEAPS alert as this
+    # year's weekly - a confident, wrong contract inside the 45-day window.
+    # A stated past year stays past; trade_handler rejects past expiries.
+    for m in re.finditer(r"\b([A-Za-z]{3,9})\s*(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+((?:19|20)\d{2})\b)?", text, re.I):
         mon = m.group(1).lower()
         if mon not in MONTHS:
             continue
         try:
-            d = _nearest_friday(date(year, MONTHS[mon], int(m.group(2))))
-            if d < date.today():
-                d = _nearest_friday(date(year + 1, MONTHS[mon], int(m.group(2))))
+            if m.group(3):
+                d = _nearest_friday(date(int(m.group(3)), MONTHS[mon], int(m.group(2))))
+            else:
+                d = _nearest_friday(date(year, MONTHS[mon], int(m.group(2))))
+                if d < date.today():
+                    d = _nearest_friday(date(year + 1, MONTHS[mon], int(m.group(2))))
             found.append((d, m.start()))
         except Exception:
             continue
