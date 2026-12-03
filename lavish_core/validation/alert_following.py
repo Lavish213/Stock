@@ -171,6 +171,9 @@ def run_case(db_path,*,instrument='equity',ticker='AAPL',budget=200,trigger='tar
         interval=eq.POLL_INTERVAL_SEC if instrument=='equity' else op.POLL_INTERVAL_SEC
         model=Broker(clock,ticker,expiry,trigger,interval,market_open);monitors=[]
         for module in (th,eq,op):stack.enter_context(patch.object(module,'DEFAULT_DB',db_path))
+        # These scenarios model a full exit at her level/our guardrail. The
+        # scale-out/runner policy is covered by tests/test_options_scale_out.py.
+        stack.enter_context(patch.object(op,'SCALE_OUT_ENABLED',False))
         for module in (th,ta,eq,op):stack.enter_context(patch.object(module,'time',clock))
         stack.enter_context(patch.object(ba,'API_KEY','synthetic'))
         stack.enter_context(patch.object(ba,'API_SECRET','synthetic'))

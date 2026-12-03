@@ -36,6 +36,14 @@ def _no_network(*_a, **_k):
     raise AssertionError("network call attempted during offline replay")
 
 
+def _exit_probe(text, rec):
+    from lavish_core.trading.creator_exits import exit_fraction
+    fraction = exit_fraction(text)
+    if fraction is not None:
+        rec["exit"] = fraction
+    return fraction is not None
+
+
 def _read_text(cache: Path, stem: str) -> str:
     j, t = cache / f"{stem}.json", cache / f"{stem}.txt"
     if j.exists():
@@ -55,7 +63,7 @@ def replay(cache: Path, source: str) -> list[dict]:
     stems = sorted({p.stem for p in cache.iterdir() if p.suffix in (".json", ".txt")})
     for stem in stems:
         text = _read_text(cache, stem)
-        rec = {"kinds": [], "logs": [], "signal": None}
+        rec = {"kinds": [], "logs": [], "signal": None, "exit": None, "armed": None}
         original_classify = ah.classify
 
         def classify(s, rec=rec):
@@ -74,6 +82,9 @@ def replay(cache: Path, source: str) -> list[dict]:
                  patch.object(requests, "request", _no_network), \
                  patch.object(ah, "classify", classify), \
                  patch.object(ah, "post_discord", lambda *a, **k: None), \
+                 patch.object(ah, "_route_exit", lambda t, src, rec=rec: _exit_probe(t, rec)), \
+                 patch.object(ah, "_arm_conditional",
+                              lambda instr, tags, parsed, *a, rec=rec: rec.__setitem__("armed", (tags, parsed))), \
                  patch.object(ah, "execute_trade_from_post", lambda sig, rec=rec: rec.__setitem__("signal", sig)), \
                  patch.object(ah, "parse_alert",
                               lambda text="", img_path=None, source="", _t=text: dict(parse_text(_t, source=source),
@@ -84,7 +95,17 @@ def replay(cache: Path, source: str) -> list[dict]:
         finally:
             ah.log.removeHandler(handler)
 
-        if rec["signal"]:
+        if rec["exit"] is not None:
+            outcome = "WOULD EXIT"
+            detail = f"sell {rec['exit']:.0%} of the matching held position"
+        elif rec["armed"] is not None:
+            tags, parsed = rec["armed"]
+            cond = tags.get("condition") or {}
+            complete = all(parsed.get(k) for k in ("ticker", "side", "strike", "expiry")) and cond.get("level")
+            outcome = "WOULD ARM" if complete else "HELD: conditional (no contract or no level)"
+            detail = (f"{parsed.get('ticker')} {parsed.get('side')} {parsed.get('strike')} {parsed.get('expiry')} "
+                      f"when {cond.get('direction')} {cond.get('level')}")
+        elif rec["signal"]:
             s = rec["signal"]
             outcome = "WOULD TRADE"
             detail = " ".join(str(x) for x in (s.get("action"), s.get("ticker") or s.get("symbol"), s.get("side"),

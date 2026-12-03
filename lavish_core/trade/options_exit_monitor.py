@@ -56,7 +56,23 @@ MAX_MONITOR_HOURS = float(os.getenv("OPTIONS_EXIT_MAX_MONITOR_HOURS", "8"))
 OUR_STOP_LOSS_PCT = float(os.getenv("OPTIONS_OWN_STOP_LOSS_PCT", "0.50"))       # exit if premium down 50%
 OUR_TRAIL_TRIGGER_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_TRIGGER_PCT", "0.30"))  # start trailing once up 30%
 OUR_TRAIL_DRAWDOWN_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_DRAWDOWN_PCT", "0.20"))  # give back at most 20% off the high
-EXPIRY_FORCE_CLOSE_MINUTES = float(os.getenv("OPTIONS_EXPIRY_FORCE_CLOSE_MINUTES", "30"))  # force out N min before close, on expiry day
+EXPIRY_FORCE_CLOSE_MINUTES = float(os.getenv("OPTIONS_EXPIRY_FORCE_CLOSE_MINUTES", "30"))
+
+# Scale-out, modelled on how the creator manages her own trades: at her
+# target ("then we sell 85% of contracts and ride the rest") or, with no
+# target, at +20% premium ("all I did was aim for 20% ... sold 80% of them
+# once they were up 20%"), sell most of the position and keep a runner.
+# The runner's stop moves to breakeven, so a winner can't turn into a loss;
+# trailing/expiry/her-stop guardrails keep running on it.
+SCALE_OUT_ENABLED = os.getenv("OPTIONS_SCALE_OUT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+SCALE_OUT_FRACTION = float(os.getenv("OPTIONS_SCALE_OUT_FRACTION", "0.80"))
+SCALE_OUT_GAIN_PCT = float(os.getenv("OPTIONS_SCALE_OUT_GAIN_PCT", "0.20"))
+RUNNER_BREAKEVEN_STOP = os.getenv("OPTIONS_RUNNER_BREAKEVEN_STOP", "true").strip().lower() in ("1", "true", "yes", "on")
+
+
+def scale_out_qty(qty: int, fraction: float) -> int:
+    """Contracts to sell: floor(qty*fraction), at least 1. One lot sells it all."""
+    return min(qty, max(1, int(qty * fraction + 1e-9)))  # force out N min before close, on expiry day
 
 # Exit-fill confirmation poll - same names/defaults as trade_handler.py's
 # entry-side confirmation, deliberately: same kind of operation (confirm a
@@ -159,7 +175,7 @@ def watch_and_exit(
                 f"unmanaged, still being watched."
             )
 
-    def _exit(reason: str, underlying_price: Optional[float] = None) -> Optional[Dict[str, Any]]:
+    def _exit(reason: str, underlying_price: Optional[float] = None, state=None) -> Optional[Dict[str, Any]]:
         """
         One exit attempt: submit a closing order, then poll for a real
         fill. Returns the terminal result only once actually filled;
@@ -171,7 +187,8 @@ def watch_and_exit(
         nonlocal consecutive_failures
         # Order-status recovery does not require a new executable quote.
         # Never submit a replacement without one, even after cancellation.
-        in_flight = getattr(exit_state, "pending", None) is not None or getattr(exit_state, "unknown", False)
+        state = state or exit_state
+        in_flight = getattr(state, "pending", None) is not None or getattr(state, "unknown", False)
         try:
             limit_price = _option_limit_price(contract_symbol)
         except Exception as exc:
@@ -197,7 +214,7 @@ def watch_and_exit(
 
         if limit_price is None and not in_flight:
             return None
-        outcome = exit_state.attempt(
+        outcome = state.attempt(
             lambda remaining, client_id: place_option_order(contract_symbol=contract_symbol, side="sell", qty=remaining, order_type="limit", limit_price=limit_price, client_order_id=client_id),
             get_order_by_client_id, get_order, cancel_order, EXIT_FILL_POLL_ATTEMPTS,
             lambda: time.sleep(EXIT_FILL_POLL_INTERVAL_SEC),
@@ -214,6 +231,7 @@ def watch_and_exit(
     allowed_resume_reasons = {
         "her_target", "her_stop", "our_stop_loss", "our_trailing_stop",
         "expiry_force_close", "max_hold_timeout",
+        "our_take_profit", "runner_breakeven_stop", "her_exit_post",
     }
     if resume_exit_reason is not None and resume_exit_reason not in allowed_resume_reasons:
         raise ValueError("Invalid resumed exit reason")
@@ -234,6 +252,43 @@ def watch_and_exit(
         finally:
             store.con.close()
 
+    def _plan(method, *args):
+        from lavish_core.db.hybrid_store import HybridStore
+        store = HybridStore(DEFAULT_DB)
+        try:
+            return getattr(store, method)(contract_symbol, exit_state.position_epoch, *args)
+        finally:
+            store.con.close()
+
+    qty_now = int(qty)
+    trims = []            # [{"qty", "price", "reason"}] realized before the final exit
+    pending_trim = None   # (ExitState, reason) while a partial sale is in flight
+    scale_out_blocked = False
+    try:
+        runner = bool(_plan("is_scaled_out"))
+    except Exception:
+        runner = False
+
+    def _start_trim(sell_qty, reason):
+        nonlocal pending_trim
+        log.info("%s: %s - selling %d of %d contracts, keeping a runner.", contract_symbol, reason, sell_qty, qty_now)
+        pending_trim = (ExitState(sell_qty, db_path=DEFAULT_DB, symbol=contract_symbol,
+                                  venue=os.getenv("TRADE_MODE", "paper"), position_epoch=exit_state.position_epoch),
+                        reason)
+
+    def _scale_or_exit(reason, fraction):
+        """Return a full-exit reason, or start a partial sale and return None."""
+        sell = qty_now if fraction >= 1 else scale_out_qty(qty_now, fraction)
+        if sell >= qty_now:
+            return reason
+        _start_trim(sell, reason)
+        return None
+
+    def _finish(result):
+        if trims and isinstance(result, dict):
+            result = dict(result, trims=list(trims))
+        return result
+
     loop_errors = 0
     latched_reason = resume_exit_reason
     latched_underlying_price = resume_underlying_price
@@ -242,21 +297,34 @@ def watch_and_exit(
             triggered_reason: Optional[str] = latched_reason
             underlying_price = latched_underlying_price if latched_reason else latest_quote(underlying_symbol)
 
+            # --- her own exit post ("sell 90% and ride the rest", "closed") ---
+            if triggered_reason is None and pending_trim is None:
+                request = None
+                try:
+                    request = _plan("get_exit_request")
+                except Exception as exc:
+                    log.warning("%s: could not read exit requests (%s)", contract_symbol, type(exc).__name__)
+                if request is not None:
+                    triggered_reason = _scale_or_exit("her_exit_post", request["fraction"])
+                    if triggered_reason is None:
+                        _plan("clear_exit_request")
+
             # --- her stated levels (checked first - this is the call being copied) ---
-            if triggered_reason is None and underlying_price is not None:
-                if is_call:
-                    if target_underlying is not None and underlying_price >= target_underlying:
+            if triggered_reason is None and pending_trim is None and underlying_price is not None:
+                target_hit = target_underlying is not None and (
+                    underlying_price >= target_underlying if is_call else underlying_price <= target_underlying)
+                stop_hit = stop_underlying is not None and (
+                    underlying_price <= stop_underlying if is_call else underlying_price >= stop_underlying)
+                if target_hit and not runner:
+                    if SCALE_OUT_ENABLED and not scale_out_blocked:
+                        triggered_reason = _scale_or_exit("her_target", SCALE_OUT_FRACTION)
+                    else:
                         triggered_reason = "her_target"
-                    elif stop_underlying is not None and underlying_price <= stop_underlying:
-                        triggered_reason = "her_stop"
-                else:
-                    if target_underlying is not None and underlying_price <= target_underlying:
-                        triggered_reason = "her_target"
-                    elif stop_underlying is not None and underlying_price >= stop_underlying:
-                        triggered_reason = "her_stop"
+                elif stop_hit:
+                    triggered_reason = "her_stop"
 
             # --- our own guardrails (always run, regardless of whether she gave levels) ---
-            if triggered_reason is None:
+            if triggered_reason is None and pending_trim is None:
                 premium = _option_limit_price(contract_symbol)
                 if premium is not None and entry_price > 0:
                     pnl_pct = (premium - entry_price) / entry_price
@@ -267,11 +335,16 @@ def watch_and_exit(
 
                     if pnl_pct <= -OUR_STOP_LOSS_PCT:
                         triggered_reason = "our_stop_loss"
+                    elif runner and RUNNER_BREAKEVEN_STOP and pnl_pct <= 0:
+                        triggered_reason = "runner_breakeven_stop"
                     elif trailing_active and (high_water_pct - pnl_pct) >= OUR_TRAIL_DRAWDOWN_PCT:
                         triggered_reason = "our_trailing_stop"
+                    elif (SCALE_OUT_ENABLED and not runner and not scale_out_blocked
+                          and target_underlying is None and pnl_pct >= SCALE_OUT_GAIN_PCT):
+                        triggered_reason = _scale_or_exit("our_take_profit", SCALE_OUT_FRACTION)
 
             # --- forced close near expiration, regardless of P&L ---
-            if triggered_reason is None and expiry is not None and datetime.now(timezone.utc).date() >= expiry:
+            if triggered_reason is None and pending_trim is None and expiry is not None and datetime.now(timezone.utc).date() >= expiry:
                 mins_left = _minutes_to_close()
                 if mins_left is not None and mins_left <= EXPIRY_FORCE_CLOSE_MINUTES:
                     triggered_reason = "expiry_force_close"
@@ -287,15 +360,45 @@ def watch_and_exit(
                     _persist_intent(triggered_reason, underlying_price)
                     latched_reason = triggered_reason
                     latched_underlying_price = underlying_price
+                    if triggered_reason == "her_exit_post":
+                        _plan("clear_exit_request")
                 result = _exit(triggered_reason, underlying_price)
                 if result is not None:
                     if result.get("status") == "exited":
                         _clear_intent()
+                    result = _finish(result)
                     if on_exit:
                         on_exit(result)
                     return result
                 # else: this attempt failed/unconfirmed - already logged/alerted
                 # inside _exit(); fall through and retry next iteration.
+            elif pending_trim is not None:
+                trim_state, trim_reason = pending_trim
+                result = _exit(trim_reason, underlying_price, state=trim_state)
+                if result is not None and result.get("status") == "exited":
+                    sold = int(result["filled_qty"])
+                    qty_now -= sold
+                    trims.append({"qty": sold, "price": result["option_price"], "reason": trim_reason})
+                    pending_trim = None
+                    runner = True
+                    exit_state = ExitState(qty_now, db_path=DEFAULT_DB, symbol=contract_symbol,
+                                           venue=os.getenv("TRADE_MODE", "paper"),
+                                           position_epoch=exit_state.position_epoch)
+                    _plan("mark_scaled_out")
+                    post_discord(f"✂️ {contract_symbol}: sold {sold} @ {result['option_price']:.2f} ({trim_reason}); "
+                                 f"riding {qty_now} with the stop at breakeven ({entry_price:.2f}).")
+                elif result is not None and result.get("status") == "fill_unverified":
+                    result = _finish(result)
+                    if on_exit:
+                        on_exit(result)
+                    return result
+                elif result is not None:
+                    # No usable bid for the partial sale: stop trying to scale
+                    # out; every full-exit guardrail keeps running.
+                    pending_trim = None
+                    scale_out_blocked = True
+                    post_discord(f"⚠️ {contract_symbol}: could not scale out ({result.get('status')}); "
+                                 "keeping the whole position under the normal guardrails.")
         except Exception as e:
             # Real gap found and fixed: every call above is supposed to
             # swallow its own errors (latest_quote/_option_limit_price are
@@ -324,6 +427,33 @@ def watch_and_exit(
     # than returning a failure that would falsely read as "handled".
     log.warning("%s: max monitor window (%.1fh) reached; continuing %s exit.",
                 contract_symbol, MAX_MONITOR_HOURS, latched_reason or "max_hold_timeout")
+    # Never run two closing orders at once: settle an in-flight partial sale
+    # (its outcome, not a replacement) before the forced close.
+    while pending_trim is not None:
+        try:
+            trim_state, trim_reason = pending_trim
+            if trim_state.pending is None and not trim_state.unknown:
+                pending_trim = None   # never submitted - nothing to settle
+                break
+            result = _exit(trim_reason, latched_underlying_price, state=trim_state)
+            if result is not None:
+                if result.get("status") == "exited":
+                    sold = int(result["filled_qty"])
+                    qty_now -= sold
+                    trims.append({"qty": sold, "price": result["option_price"], "reason": trim_reason})
+                    exit_state = ExitState(qty_now, db_path=DEFAULT_DB, symbol=contract_symbol,
+                                           venue=os.getenv("TRADE_MODE", "paper"),
+                                           position_epoch=exit_state.position_epoch)
+                elif result.get("status") == "fill_unverified":
+                    result = _finish(result)
+                    if on_exit:
+                        on_exit(result)
+                    return result
+                pending_trim = None
+                break
+        except Exception as e:
+            log.error("%s: settling partial sale before forced close failed: %s", contract_symbol, e)
+        time.sleep(POLL_INTERVAL_SEC)
     if latched_reason is None:
         _persist_intent("max_hold_timeout", latched_underlying_price)
         latched_reason = "max_hold_timeout"
@@ -333,6 +463,7 @@ def watch_and_exit(
             if result is not None:
                 if result.get("status") == "exited":
                     _clear_intent()
+                result = _finish(result)
                 if on_exit:
                     on_exit(result)
                 return result

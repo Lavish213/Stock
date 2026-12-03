@@ -42,3 +42,20 @@ def _default_exit_lookup_confirms_absent(monkeypatch,tmp_path):
     for module in (options_exit_monitor, equity_exit_monitor):
         monkeypatch.setattr(module,"get_order_by_client_id",lambda *args:None)
         monkeypatch.setattr(module,"DEFAULT_DB",tmp_path / "exit-journal.duckdb")
+
+
+# Default the account-level entry rules (max open positions / entries per
+# day / late-session cutoffs) to pass, same precedent as the gatekeeper
+# above: older tests exercise sizing, fills and broker errors, place more
+# than MAX_ENTRIES_PER_DAY orders, and use a minimal clock with no
+# next_close. tests/test_entry_rules.py covers the rules and their wiring.
+@pytest.fixture(autouse=True)
+def _default_entry_rules_pass(monkeypatch, request):
+    if "real_entry_rules" in request.keywords:
+        return
+    import lavish_core.trading.trade_handler as th
+    monkeypatch.setattr(th, "entry_rules_ok", lambda *a, **k: (True, "ok"))
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_entry_rules: run the real account-level entry rules")

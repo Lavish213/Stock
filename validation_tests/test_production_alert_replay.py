@@ -20,7 +20,9 @@ def test_real_pipeline_positive_entries_exits_duplicates_and_restart(tmp_path):
     assert any(r['recovered_monitors']==1 for r in sessions)
     assert any(e['reason']=='her_target' for r in sessions for e in r['exit_results'])
     assert any(e['reason']=='our_stop_loss' for r in sessions for e in r['exit_results'])
-    assert any(r['creator_exit_gap'] for r in sessions)
+    # Her trim/close posts are now followed (formerly a documented gap).
+    creator=[r for r in sessions if r['kind'].startswith('creator_') and r['entry_orders']]
+    assert creator and not any(r['creator_exit_gap'] for r in creator)
 
 
 @pytest.mark.parametrize('offset,kind',[(0,'target'),(1,'premium_stop'),(2,'partial_entry'),
@@ -46,7 +48,13 @@ def test_isolated_scenario_reaches_actual_path(tmp_path,offset,kind):
         assert row['recovered_monitors']==1
         sells=[e for e in row['fills'] if e['side']=='SELL']
         assert len(sells)==2 and sells[0]['qty']==1
-    if kind.startswith('creator_'):assert row['creator_exit_gap']
+    if kind.startswith('creator_'):
+        assert not row['creator_exit_gap']
+        final=row['exit_results'][0]
+        if kind=='creator_close_lifecycle':
+            assert final['reason']=='her_exit_post'
+        else:
+            assert final['trims'][0]['reason']=='her_exit_post'
     if kind=='partial_entry':
         buys=[e for e in result['exchange_events'] if e['side']=='BUY']
         assert len(buys)>1 and buys[0]['qty']==1

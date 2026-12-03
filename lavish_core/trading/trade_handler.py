@@ -20,6 +20,7 @@ from lavish_core.trade.circuit_breaker import check_ok as circuit_breaker_check_
 from lavish_core.trade.reconcile import mark_watched, unmark_watched
 from lavish_core.trade.portfolio_risk import check_correlation_ok
 from lavish_core.trade.pdt_guard import check_pdt_ok
+from lavish_core.trade.entry_rules import entry_rules_ok
 from lavish_core.trade.candle_gatekeeper import confirm_entry, ENABLED as GATEKEEPER_ENABLED
 from lavish_core.trade.broker_errors import BrokerOrderRejected
 from lavish_core.utils.alerts import post_discord
@@ -197,7 +198,7 @@ def _find_duplicate_signal(
             return src
     return None
 
-def execute_trade_from_post(signal: Dict[str, Any]) -> None:
+def execute_trade_from_post(signal: Dict[str, Any], *, conditional_confirmed: bool = False) -> None:
     """
     Dispatches to the options or equity path based on the signal's shape.
     Dedupes against the *other* alert source first - see
@@ -213,6 +214,11 @@ def execute_trade_from_post(signal: Dict[str, Any]) -> None:
         amount_usd(optional), note(optional) }
     """
     signal = dict(signal)
+    # Only armed_setups (after the market itself confirmed her trigger) may
+    # skip the candle gatekeeper; never trust the flag from signal content.
+    signal.pop("_conditional_confirmed", None)
+    if conditional_confirmed:
+        signal["_conditional_confirmed"] = True
     try:
         confidence = finite_number(signal.get("confidence", 0))
         if not 0 <= confidence <= 1:
@@ -363,7 +369,9 @@ def _execute_option_trade(signal: Dict[str, Any]) -> bool:
     # _execute_equity_trade's gate on why this can't block synchronously
     # here (handle_alert_text() runs directly inside the Discord/Patreon
     # asyncio event loops) - hands off to a background thread and returns.
-    if GATEKEEPER_ENABLED and TRADE_MODE in ("paper", "live"):
+    # A confirmed conditional setup already waited for HOLD_MINUTES closes
+    # beyond her level; its drift check (below) is measured from that level.
+    if GATEKEEPER_ENABLED and TRADE_MODE in ("paper", "live") and not signal.get("_conditional_confirmed"):
         direction = "bullish" if option_side == "CALL" else "bearish"
         log.info("Gatekeeper: queuing %s %s for candle confirmation before placing an order.", ticker, option_side)
         threading.Thread(
@@ -538,6 +546,16 @@ def _finish_option_entry(
             meta={"reason": pdt_reason, "source": signal.get("source", "discord"), "note": note},
         )
         log.error("Skip options trade: %s", pdt_reason)
+        return True
+
+    rules_ok, rules_reason = entry_rules_ok(store, expiry=expiry, get_clock=get_clock)
+    if not rules_ok:
+        store.submit_order(
+            symbol=contract["symbol"], side="buy", qty=qty, order_type="limit",
+            limit_price=mid_price, tif="day", venue=TRADE_MODE, status="rejected",
+            meta={"reason": rules_reason, "source": signal.get("source", "discord"), "note": note},
+        )
+        log.error("Skip options trade: %s", rules_reason)
         return True
 
     from lavish_core.trade.trade_agent import load_risk_limits, sha1_str
@@ -746,7 +764,12 @@ def _finish_option_entry(
         exit_store = HybridStore(duckdb_path=str(DEFAULT_DB), redis_url=os.environ.get("REDIS_URL") or None)
         exit_price = result.get("option_price")
         if result.get("status") == "exited" and exit_price is not None:
-            pnl = (float(exit_price) - entry_price) * 100 * filled_qty_n
+            # Scale-outs sold part of the position earlier; book the whole
+            # trade's P&L (trims + final exit) as one outcome.
+            trims = result.get("trims") or []
+            final_qty = float(result.get("filled_qty") or (filled_qty_n - sum(t["qty"] for t in trims)))
+            pnl = (float(exit_price) - entry_price) * 100 * final_qty + sum(
+                (float(t["price"]) - entry_price) * 100 * t["qty"] for t in trims)
             outcome_id = (result.get("order") or {}).get("id",oid)
             applied = (True if exit_store.try_claim_outcome(f"outcome:{outcome_id}") else None) if result.get("ledger_recorded") else exit_store.log_fill(
                 order_id=oid, symbol=contract["symbol"], side="sell",
@@ -1043,6 +1066,16 @@ def _finish_equity_entry(
                 meta={"reason": pdt_reason, **meta},
             )
             log.error("Skip trade: %s", pdt_reason)
+            return True
+
+        rules_ok, rules_reason = entry_rules_ok(store, get_clock=get_clock)
+        if not rules_ok:
+            store.submit_order(
+                symbol=sym, side=side, qty=qty, order_type="market",
+                tif="day", venue=TRADE_MODE, status="rejected",
+                meta={"reason": rules_reason, **meta},
+            )
+            log.error("Skip trade: %s", rules_reason)
             return True
 
     log.info("🔔 signal → %s %s (qty=%.0f, conf=%.2f, mode=%s, ref=%.2f, tp=%s, sl=%s, her_target=%s, her_stop=%s)",

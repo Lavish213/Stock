@@ -140,6 +140,14 @@ SCHEMA_SQL: List[str] = [
     "CREATE TABLE IF NOT EXISTS position_epochs (symbol TEXT PRIMARY KEY, epoch TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS fill_events (event_id TEXT PRIMARY KEY, fill_id TEXT)",
     "CREATE TABLE IF NOT EXISTS risk_reservations (client_id TEXT PRIMARY KEY, symbol TEXT, qty DOUBLE, price DOUBLE, multiplier DOUBLE, created_at TIMESTAMP)",
+    # Scale-out / creator-exit plan state, bound to one position lifecycle
+    # (epoch) so a restart neither trims twice nor applies a request to a
+    # newer position in the same contract.
+    "CREATE TABLE IF NOT EXISTS scale_outs (symbol TEXT, epoch TEXT, done_at TIMESTAMP, PRIMARY KEY(symbol, epoch))",
+    # Creator conditional setups ("break and hold above X") waiting for the
+    # market to confirm them. See lavish_core/trading/armed_setups.py.
+    "CREATE TABLE IF NOT EXISTS armed_setups (id TEXT PRIMARY KEY, ticker TEXT, side TEXT, strike DOUBLE, expiry TEXT, direction TEXT, level DOUBLE, signal TEXT, armed_at TEXT, expires_at TEXT, status TEXT, detail TEXT)",
+    "CREATE TABLE IF NOT EXISTS exit_requests (symbol TEXT PRIMARY KEY, epoch TEXT NOT NULL, fraction DOUBLE NOT NULL, reference TEXT, requested_at TIMESTAMP)",
     """CREATE TABLE IF NOT EXISTS exit_intents (
         symbol TEXT PRIMARY KEY,
         reason TEXT,
@@ -453,6 +461,7 @@ class HybridStore:
         allowed = {
             "her_target", "her_stop", "our_stop_loss", "our_trailing_stop",
             "expiry_force_close", "max_hold_timeout",
+            "our_take_profit", "runner_breakeven_stop", "her_exit_post",
         }
         if reason not in allowed:
             raise ValueError("Invalid exit intent reason")
@@ -469,6 +478,48 @@ class HybridStore:
                 "triggered_at=excluded.triggered_at",
                 (symbol.upper(), reason, price, _utcnow()),
             )
+
+    def mark_scaled_out(self, symbol: str, epoch: str) -> None:
+        self.execute("INSERT INTO scale_outs VALUES (?,?,?) ON CONFLICT DO NOTHING", (symbol.upper(), epoch, _utcnow()))
+
+    def is_scaled_out(self, symbol: str, epoch) -> bool:
+        if not epoch or epoch is ...:
+            return False
+        return bool(self.fetchall("SELECT 1 FROM scale_outs WHERE symbol=? AND epoch=?", (symbol.upper(), epoch)))
+
+    def request_exit(self, symbol: str, fraction: float, reference: str = "") -> Optional[str]:
+        """Queue a creator-requested trim/close for the CURRENT lifecycle.
+
+        Returns the bound epoch, or None when there is no confirmed position.
+        The exit monitor owning the position executes it; nothing here
+        touches the broker.
+        """
+        fraction = finite_number(fraction, positive=True)
+        if fraction > 1:
+            raise ValueError("Exit fraction above 1")
+        with _positions_lock:
+            epoch = self.get_position_epoch(symbol)
+            if not epoch:
+                return None
+            self.execute(
+                "INSERT INTO exit_requests VALUES (?,?,?,?,?) ON CONFLICT(symbol) DO UPDATE SET "
+                "epoch=excluded.epoch, fraction=excluded.fraction, reference=excluded.reference, "
+                "requested_at=excluded.requested_at",
+                (symbol.upper(), epoch, fraction, reference[:200], _utcnow()))
+            return epoch
+
+    def get_exit_request(self, symbol: str, epoch) -> Optional[Dict[str, Any]]:
+        rows = self.fetchall("SELECT epoch, fraction, reference FROM exit_requests WHERE symbol=?", (symbol.upper(),))
+        if not rows:
+            return None
+        if rows[0][0] != epoch:
+            # Belongs to an earlier lifecycle: never apply it to this one.
+            self.execute("DELETE FROM exit_requests WHERE symbol=? AND epoch=?", (symbol.upper(), rows[0][0]))
+            return None
+        return {"fraction": float(rows[0][1]), "reference": rows[0][2] or ""}
+
+    def clear_exit_request(self, symbol: str, epoch) -> None:
+        self.execute("DELETE FROM exit_requests WHERE symbol=? AND epoch=?", (symbol.upper(), epoch))
 
     def get_exit_intent(self, symbol: str) -> Optional[Dict[str, Any]]:
         rows = self.fetchall(

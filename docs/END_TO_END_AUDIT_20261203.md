@@ -24,7 +24,8 @@ The bot is **not** ready to trade, for three reasons:
    teasers, 43 recaps or commentary, and the rest lack a ticker or direction
    or have conflicting fields. That includes the one complete-looking alert
    (HOOD), which was correctly rejected. Her main style is conditional ("over X
-   I like the 1/16 calls"), which the bot holds by design.
+   I like the 1/16 calls"). Since 2026-12-03 those arm and wait for the level to
+   hold (`docs/TRADING_RULES.md`), but her public teasers never include the contract.
 3. **No paper evidence exists**, so the paper gate keeps new entries halted.
    That is by design.
 
@@ -48,9 +49,9 @@ The bot is **not** ready to trade, for three reasons:
 | # | Item | Why it blocks | What to provide or decide |
 |---|---|---|---|
 | U1 | **Alert source access** | Nothing to trade without it | Patreon API creator access (`campaigns.posts` scope). Note: the Patreon API only returns posts for a campaign you **own**; as a patron you'll likely need the signed alert feed or a different route. Decide which. |
-| U2 | **Conditional-entry policy** | Her main style is "if it breaks and holds X, the Y calls". The bot holds all of these, so it will almost never trade her. | Decide: keep ignoring, or let a conditional post arm a trigger (price level + hold time + expiry) that the existing candle gatekeeper confirms. This is a design change and needs your rules before anyone builds it. |
-| U3 | **Trim / close orchestration** | When she posts "trimmed", "closed" or "stopped out", the bot holds it as position management and relies on its own exits | Decide whether her exits should close or trim the bot's matching position |
-| U4 | **Risk caps** | Required in the approval file | `max_trade_usd`, `max_gross_exposure`, `max_daily_loss_usd`, budgets |
+| U2 | ~~Conditional-entry policy~~ **Done (2026-12-03)** | You delegated the rules | Conditional setups now arm and wait for a 5-minute hold beyond her level. See `docs/TRADING_RULES.md` §2. |
+| U3 | ~~Trim / close orchestration~~ **Done (2026-12-03)** | You delegated the rules | Scale-out like hers (80% at her target or +20%, runner at breakeven), and her own trim/close posts are followed. See `docs/TRADING_RULES.md` §3. |
+| U4 | **Risk caps** (defaults now set) | The approval file still needs your dollar caps | The bot's own defaults are in `docs/TRADING_RULES.md` §4 (3 open positions, 3 entries/day, $200 options). The approval's `max_trade_usd`, `max_gross_exposure` and `max_daily_loss_usd` are still yours to write. |
 | U5 | **Server and deployment observations** | `deployment_recovery` and `notifications` evidence must be observed on the real host | Run the paper runbook, steps 1–6 |
 | U6 | **Strategy evaluation** (live only) | No evidence the strategy is profitable; the replay measures routing, not P&L | Acceptance criteria fixed in advance, plus broker exports |
 | U7 | **Key rotation** (live only) | Required live evidence | Rotate keys and record it |
@@ -72,7 +73,7 @@ The bot is **not** ready to trade, for three reasons:
 | O1 | Isolated execution gateway (one process owns broker keys; everything else sends intents) | Defence in depth: side doors are quarantined in code but still share env keys | Architectural change; needs a decision |
 | O2 | Kill switch also blocks **buy-to-cover** of short options or equity | Low: the bot doesn't open shorts on this path | Behaviour change to an emergency control. Confirm intended semantics first. |
 | O3 | Minute-bucketed default `client_order_id` (P0-5) | Low: the production handler passes explicit ids | Only affects callers that omit ids |
-| O4 | Conditional-entry engine (U2) and creator-exit following (U3) | Needed to follow her style | Needs your rules |
+| O4 | ~~Conditional-entry engine and creator-exit following~~ | Done | See U2/U3 |
 | O5 | Tradier parity for A2 (absence proof) | Tradier entries stay held until manual review | Tradier isn't the configured broker |
 | O6 | `requirements.txt` pins | Research env drift only | Not on the deploy path |
 
