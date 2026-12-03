@@ -90,10 +90,19 @@ try:
 except (ValueError,TypeError):
     print("[FAIL] Private feed configuration invalid; check paper mode, loopback host, port and strong secret.")
     ok=False
-if has_patreon_static or has_patreon_refresh or has_discord or has_private_feed:
+has_email_relay=False
+try:
+    from lavish_core.feeds import email_relay
+    if email_relay.enabled():
+        email_relay.settings()
+        has_email_relay=True
+except (ValueError,TypeError):
+    print("[FAIL] Email relay configuration invalid; see docs/EMAIL_RELAY.md (user, app password, folder, creator).")
+    ok=False
+if has_patreon_static or has_patreon_refresh or has_discord or has_private_feed or has_email_relay:
     print("[ok] At least one authenticated-source configuration is present (connectivity is checked separately).")
 else:
-    print("[FAIL] No alert source configured: configure Patreon, a permitted Discord listener, or the private signed feed.")
+    print("[FAIL] No alert source configured: configure Patreon, the email relay, a permitted Discord listener, or the private signed feed.")
     ok=False
 
 trade_mode = os.getenv("TRADE_MODE", "dry").lower()

@@ -227,8 +227,12 @@ def main() -> None:
             ("alert-feed-server",lambda:alert_feed.run_server(server),1),
             ("alert-feed-dispatcher",lambda:alert_feed.run_dispatcher(inbox),1),
         ])
+    from lavish_core.feeds import email_relay
+    if email_relay.enabled():
+        # Creator posts arriving as Patreon notification emails (docs/EMAIL_RELAY.md).
+        specs.append(("email-relay",email_relay.run_loop,email_relay.settings()["poll_seconds"]))
     discord_on=bool(discord_listener.DISCORD_USER_TOKEN and discord_listener.ACCEPT_TOS_RISK)
-    if not has_patreon and not alert_feed.enabled() and not discord_on:
+    if not has_patreon and not alert_feed.enabled() and not discord_on and not email_relay.enabled():
         raise RuntimeError("Configure an authenticated alert source before launching")
     for name,target,interval in specs:
         WORKER_HEALTH.register(name,finite_number(interval,positive=True)+grace)

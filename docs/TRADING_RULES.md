@@ -111,6 +111,7 @@ All of these fail closed when the data they need is unavailable, unless
 
 ## 5. Known limits
 
+- **Alert source:** her Patreon posts reach the bot by email (`docs/EMAIL_RELAY.md`), once you set it up.
 - **Her public posts rarely contain a tradeable call.** The details are behind
   the paywall. Until a real alert source is connected, nothing here has
   been exercised on her actual alerts.

@@ -48,7 +48,7 @@ The bot is **not** ready to trade, for three reasons:
 
 | # | Item | Why it blocks | What to provide or decide |
 |---|---|---|---|
-| U1 | **Alert source access** | Nothing to trade without it | Patreon API creator access (`campaigns.posts` scope). Note: the Patreon API only returns posts for a campaign you **own**; as a patron you'll likely need the signed alert feed or a different route. Decide which. |
+| U1 | **Alert source access** | Nothing to trade without it | Patreon API creator access (`campaigns.posts` scope). Note: the Patreon API only returns posts for a campaign you **own**; as a patron you'll likely need the signed alert feed or a different route. Decide which. **Built (2026-12-03):** the email relay reads her Patreon notification emails (`docs/EMAIL_RELAY.md`); it needs your Gmail app password and a `--check` run to confirm the emails contain the full post. |
 | U2 | ~~Conditional-entry policy~~ **Done (2026-12-03)** | You delegated the rules | Conditional setups now arm and wait for a 5-minute hold beyond her level. See `docs/TRADING_RULES.md` §2. |
 | U3 | ~~Trim / close orchestration~~ **Done (2026-12-03)** | You delegated the rules | Scale-out like hers (80% at her target or +20%, runner at breakeven), and her own trim/close posts are followed. See `docs/TRADING_RULES.md` §3. |
 | U4 | **Risk caps** (defaults now set) | The approval file still needs your dollar caps | The bot's own defaults are in `docs/TRADING_RULES.md` §4 (3 open positions, 3 entries/day, $200 options). The approval's `max_trade_usd`, `max_gross_exposure` and `max_daily_loss_usd` are still yours to write. |
