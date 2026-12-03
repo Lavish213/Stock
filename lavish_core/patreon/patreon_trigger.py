@@ -132,7 +132,8 @@ def _handle_post(post: Dict[str, Any]) -> None:
         ResearchJournal(os.environ['RESEARCH_CONTEXT_DB']).record(
             text=body, source='patreon', post_id=str(post.get('id') or ''),
             published_at=attrs.get('published_at'))
-    if classify(body)['kind'] in ('macro_context', 'progress_update', 'conditional_setup'):
+    # Conditional setups continue: the alert handler arms them (TRADING_RULES §2).
+    if classify(body)['kind'] in ('macro_context', 'progress_update'):
         log.info('Patreon context retained for review; no order dispatch')
         return
     from lavish_core.vision.extract_signal import KNOWN_TICKERS

@@ -43,6 +43,9 @@ class _FakeClock:
 _VALID_REASONS_PREFIXES = (
     "our_stop_loss", "our_trailing_stop", "her_target", "her_stop",
     "expiry_force_close", "max_hold_timeout",
+    # Scale-out rules: +20% take-profit (a 1-lot sells it all) and the
+    # runner's breakeven stop after a partial sale.
+    "our_take_profit", "runner_breakeven_stop",
 )
 
 # A confirmed $0.00 bid on a contract this monitor can't determine the

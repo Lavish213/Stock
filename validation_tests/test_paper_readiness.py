@@ -49,7 +49,9 @@ def test_approval_caps_and_never_clears_halt(tmp_path,monkeypatch):
     assert result['paper_ready'] and not result['live_ready']
     assert not db.set_kill_switch.called
     calls={c.args[0]:c.args[1] for c in db.set_risk_limit.call_args_list}
-    assert calls['max_gross_exposure']==1000 and calls['max_pos_per_symbol']==200
+    assert calls['max_gross_exposure']==1000 and calls['max_trade_notional_usd']==200
+    # max_pos_per_symbol is a quantity, not dollars: the USD cap must not be written into it.
+    assert 'max_pos_per_symbol' not in calls
     assert not validate_approval(file,account_id='fixture-paper')['live_ready']
 
 

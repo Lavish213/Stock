@@ -142,6 +142,10 @@ def replay(output, days=365, initial=1000, seed=20261015, scenario_offset=0,
             setv(module,'get_clock',lambda:session_clock(clock.now))
             setv(module,'get_order_by_client_id',lookup)
         setv(th,'broker_get_order',get_order);setv(em,'get_order',get_order)
+        # Replay quotes stay flat after the exit trigger, so a scale-out runner
+        # would only leave via the 8h max-hold. Model full exits here; the
+        # scale-out/runner policy is covered by tests/test_options_scale_out.py.
+        setv(em,'SCALE_OUT_ENABLED',False)
         setv(th,'broker_cancel_order',x.cancel);setv(em,'cancel_order',x.cancel)
         setv(broker,'get_positions',lambda:[dict(symbol=s,qty=q) for s,q in x.positions.items()])
         setv(rec,'get_positions',lambda:[dict(symbol=s,qty=q,asset_class='us_option',side='long',avg_entry_price=.1) for s,q in x.positions.items()])
@@ -240,13 +244,24 @@ def replay(output, days=365, initial=1000, seed=20261015, scenario_offset=0,
                 x.quote(kw['contract_symbol'],state['premium'],state['premium'],
                         liquidity=1 if kind=='partial_exit_restart' and not state['lost'] else 100)
                 try:
-                    result=em.watch_and_exit(**kw)
+                    if kind=='creator_trim_lifecycle':
+                        # Her trim leaves a runner; replay quotes stay flat, so
+                        # end the runner by the max-hold rule in virtual time.
+                        with patch.object(em,'MAX_MONITOR_HOURS',.25):
+                            result=em.watch_and_exit(**kw)
+                    else:
+                        result=em.watch_and_exit(**kw)
                 except ReplayRestart:
                     rec.unmark_watched(kw['contract_symbol'])
                     rec.reconcile_pending_orders()
                     recovered+=rec.reconcile_open_positions()
                     continue
                 results.append(result)
+            if kind in ('creator_trim_lifecycle','creator_close_lifecycle'):
+                # Gap = her exit post never reached the broker as a sale.
+                creator_exit_gap=not any(r.get('reason')=='her_exit_post'
+                                         or any(t['reason']=='her_exit_post' for t in r.get('trims',[]))
+                                         for r in results if isinstance(r,dict))
             store=hs.HybridStore(journal)
             ledger=store.fetchall('SELECT side,qty,price,fee FROM fills')
             expected=initial+sum((1 if side=='sell' else -1)*qty*price*100-fee for side,qty,price,fee in ledger)

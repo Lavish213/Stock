@@ -24,7 +24,11 @@ def enforce(store, *, account=None, path=None):
         if not approval['paper_ready']:
             raise ValueError('Paper evidence not approved')
         limits = approval['limits']
-        budgets = [finite_number(os.getenv(k, '0'), positive=True) for k in ('DEFAULT_TRADE_DOLLARS', 'DEFAULT_OPTION_TRADE_DOLLARS')]
+        # Same defaults trade_handler sizes with when the variable is unset
+        # (500 equity / 200 options) - reading '0' here let an unset budget
+        # pass the check while real entries were sized at the code default.
+        budgets = [finite_number(os.getenv(k, default), nonnegative=True)
+                   for k, default in (('DEFAULT_TRADE_DOLLARS', '500'), ('DEFAULT_OPTION_TRADE_DOLLARS', '200'))]
         if max(budgets) > limits['max_trade_usd']:
             raise ValueError('Paper budgets exceed approval')
         risk = store.get_risk_limits()
@@ -35,7 +39,9 @@ def enforce(store, *, account=None, path=None):
         # Tighten existing exposure caps; never enlarge them during approval.
         # Write back only the keys actually changed (not the whole risk_limits
         # table) since this runs on every watchdog tick.
-        for key, cap in (('max_gross_exposure', limits['max_gross_exposure']), ('max_pos_per_symbol', limits['max_trade_usd'])):
+        # max_trade_usd is dollars per entry; max_pos_per_symbol is a share/
+        # contract COUNT, so the approval cap must never be written into it.
+        for key, cap in (('max_gross_exposure', limits['max_gross_exposure']), ('max_trade_notional_usd', limits['max_trade_usd'])):
             store.set_risk_limit(key, min(finite_number(risk.get(key, cap), positive=True), cap))
         return approval
     except Exception:

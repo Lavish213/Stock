@@ -20,7 +20,9 @@ from lavish_core.trade.circuit_breaker import check_ok as circuit_breaker_check_
 from lavish_core.trade.reconcile import mark_watched, unmark_watched
 from lavish_core.trade.portfolio_risk import check_correlation_ok
 from lavish_core.trade.pdt_guard import check_pdt_ok
+from lavish_core.trade.entry_rules import entry_rules_ok
 from lavish_core.trade.candle_gatekeeper import confirm_entry, ENABLED as GATEKEEPER_ENABLED
+from lavish_core.trade.broker_errors import BrokerOrderRejected
 from lavish_core.utils.alerts import post_discord
 
 log = get_logger("trade", log_dir="logs")
@@ -196,7 +198,7 @@ def _find_duplicate_signal(
             return src
     return None
 
-def execute_trade_from_post(signal: Dict[str, Any]) -> None:
+def execute_trade_from_post(signal: Dict[str, Any], *, conditional_confirmed: bool = False) -> None:
     """
     Dispatches to the options or equity path based on the signal's shape.
     Dedupes against the *other* alert source first - see
@@ -212,6 +214,11 @@ def execute_trade_from_post(signal: Dict[str, Any]) -> None:
         amount_usd(optional), note(optional) }
     """
     signal = dict(signal)
+    # Only armed_setups (after the market itself confirmed her trigger) may
+    # skip the candle gatekeeper; never trust the flag from signal content.
+    signal.pop("_conditional_confirmed", None)
+    if conditional_confirmed:
+        signal["_conditional_confirmed"] = True
     try:
         confidence = finite_number(signal.get("confidence", 0))
         if not 0 <= confidence <= 1:
@@ -362,7 +369,9 @@ def _execute_option_trade(signal: Dict[str, Any]) -> bool:
     # _execute_equity_trade's gate on why this can't block synchronously
     # here (handle_alert_text() runs directly inside the Discord/Patreon
     # asyncio event loops) - hands off to a background thread and returns.
-    if GATEKEEPER_ENABLED and TRADE_MODE in ("paper", "live"):
+    # A confirmed conditional setup already waited for HOLD_MINUTES closes
+    # beyond her level; its drift check (below) is measured from that level.
+    if GATEKEEPER_ENABLED and TRADE_MODE in ("paper", "live") and not signal.get("_conditional_confirmed"):
         direction = "bullish" if option_side == "CALL" else "bearish"
         log.info("Gatekeeper: queuing %s %s for candle confirmation before placing an order.", ticker, option_side)
         threading.Thread(
@@ -539,6 +548,16 @@ def _finish_option_entry(
         log.error("Skip options trade: %s", pdt_reason)
         return True
 
+    rules_ok, rules_reason = entry_rules_ok(store, expiry=expiry, get_clock=get_clock)
+    if not rules_ok:
+        store.submit_order(
+            symbol=contract["symbol"], side="buy", qty=qty, order_type="limit",
+            limit_price=mid_price, tif="day", venue=TRADE_MODE, status="rejected",
+            meta={"reason": rules_reason, "source": signal.get("source", "discord"), "note": note},
+        )
+        log.error("Skip options trade: %s", rules_reason)
+        return True
+
     from lavish_core.trade.trade_agent import load_risk_limits, sha1_str
     client_id = "option_" + sha1_str(f"{contract['symbol']}|buy|{qty}|{int(time.time()//60)}")[:24]
     try:
@@ -550,6 +569,7 @@ def _finish_option_entry(
     if TRADE_MODE == "live":
         from lavish_core.trade.live_readiness import approved_entry_limits
         approved=approved_entry_limits(store,qty*mid_price*100,equity,account.get("id") or account.get("account_number"))
+        limits.max_trade_notional=min(v for v in (limits.max_trade_notional, approved["max_trade_usd"]) if v is not None)
         limits.max_gross_exposure=min(limits.max_gross_exposure,approved["max_gross_exposure"])
     reservation=store.reserve_entry(client_id,contract["symbol"],qty,mid_price,limits,equity,multiplier=100)
     if reservation:
@@ -561,21 +581,33 @@ def _finish_option_entry(
         return True
     try:
         order = place_option_order(contract_symbol=contract["symbol"], side="buy", qty=qty, order_type="limit", limit_price=mid_price, client_order_id=client_id)
+    except BrokerOrderRejected as exc:
+        # Definitive refusal (HTTP 4xx): no order exists, so the reservation
+        # can be released and the alert may be retried.
+        log.warning("Options entry rejected by broker (%s) for %s", exc.status_code, contract["symbol"])
+        store.set_order_status(oid,"rejected")
+        store.release_entry(client_id)
+        return False
     except Exception:
+        # Ambiguous (timeout, dropped connection, 5xx): the order may have
+        # reached the broker. A lookup can miss an order that was accepted a
+        # moment ago, and the minute-bucketed client_id means a later retry
+        # would NOT be deduplicated by the broker - so "not found" is never
+        # treated as "rejected" here. The journal stays submission_unknown,
+        # the reservation stays held, reserve_entry refuses further buys of
+        # this contract, and reconcile_pending_orders resolves it (adopting
+        # a late order, or releasing it after a grace period with none).
         try:
             order = get_order_by_client_id(client_id)
         except Exception:
-            store.set_order_status(oid,"submission_unknown")
-            return True
-        if order is None and BROKER_PROVIDER == "tradier":
-            store.set_order_status(oid,"submission_unknown")
-            return True
-        if order is None:
-            store.set_order_status(oid,"rejected")
-            store.release_entry(client_id)
-            return False
+            order = None
         if not order:
             store.set_order_status(oid,"submission_unknown")
+            log.error("Options entry outcome unknown for %s (client_id=%s) - held for reconciliation",
+                      contract["symbol"], client_id)
+            post_discord(f"⚠️ Options entry for {contract['symbol']} timed out with an unknown outcome. "
+                         f"New buys of this contract are blocked until reconciliation confirms whether "
+                         f"the order exists at the broker.")
             return True
 
     if not isinstance(order,dict) or not order.get("id"):
@@ -677,6 +709,35 @@ def _finish_option_entry(
             log.info("Canceled unfilled remainder of partially-filled options order for %s.", contract["symbol"])
         except Exception as e:
             log.warning("Cancel of partially-filled options order remainder %s failed: %s", contract["symbol"], e)
+        # More contracts can fill between the last poll and the cancel taking
+        # effect. Re-read the order so the fill we journal and monitor is the
+        # final cumulative one, not the pre-cancel snapshot; otherwise the
+        # extra contracts would sit unmonitored until a reconcile sweep.
+        for _ in range(OPTIONS_FILL_POLL_ATTEMPTS):
+            try:
+                polled = broker_get_order(broker_oid)
+                if not isinstance(polled, dict):
+                    raise ValueError('Malformed option order poll')
+                verify_identity(dict(order, **polled), broker_oid)
+                refreshed_qty = finite_number(polled.get("filled_qty", filled_qty) or 0, nonnegative=True)
+                if (not refreshed_qty.is_integer() or refreshed_qty > qty or refreshed_qty < actual_qty
+                        or (polled.get("status") == 'filled' and refreshed_qty != qty)):
+                    raise ValueError('Option cumulative fill does not match request')
+                order = dict(order, **polled)
+                final_status = polled.get("status", final_status)
+                if refreshed_qty > actual_qty:
+                    actual_qty = refreshed_qty
+                    filled_qty_n = int(refreshed_qty)
+                    entry_price = finite_number(polled.get("filled_avg_price"), positive=True)
+                    entry_fee = finite_number(order.get('filled_fee', 0), nonnegative=True)
+            except ValueError:
+                return quarantine()
+            except Exception as e:
+                log.warning("Post-cancel poll failed for %s: %s", broker_oid, e)
+                break
+            if final_status in ('filled', 'canceled', 'expired', 'rejected'):
+                break
+            time.sleep(OPTIONS_FILL_POLL_INTERVAL_SEC)
 
     # Use the real fill price (slippage vs. the mid_price we sized/quoted
     # against) for both the exit-monitor's entry baseline and P&L, not the
@@ -703,7 +764,12 @@ def _finish_option_entry(
         exit_store = HybridStore(duckdb_path=str(DEFAULT_DB), redis_url=os.environ.get("REDIS_URL") or None)
         exit_price = result.get("option_price")
         if result.get("status") == "exited" and exit_price is not None:
-            pnl = (float(exit_price) - entry_price) * 100 * filled_qty_n
+            # Scale-outs sold part of the position earlier; book the whole
+            # trade's P&L (trims + final exit) as one outcome.
+            trims = result.get("trims") or []
+            final_qty = float(result.get("filled_qty") or (filled_qty_n - sum(t["qty"] for t in trims)))
+            pnl = (float(exit_price) - entry_price) * 100 * final_qty + sum(
+                (float(t["price"]) - entry_price) * 100 * t["qty"] for t in trims)
             outcome_id = (result.get("order") or {}).get("id",oid)
             applied = (True if exit_store.try_claim_outcome(f"outcome:{outcome_id}") else None) if result.get("ledger_recorded") else exit_store.log_fill(
                 order_id=oid, symbol=contract["symbol"], side="sell",
@@ -1000,6 +1066,16 @@ def _finish_equity_entry(
                 meta={"reason": pdt_reason, **meta},
             )
             log.error("Skip trade: %s", pdt_reason)
+            return True
+
+        rules_ok, rules_reason = entry_rules_ok(store, get_clock=get_clock)
+        if not rules_ok:
+            store.submit_order(
+                symbol=sym, side=side, qty=qty, order_type="market",
+                tif="day", venue=TRADE_MODE, status="rejected",
+                meta={"reason": rules_reason, **meta},
+            )
+            log.error("Skip trade: %s", rules_reason)
             return True
 
     log.info("🔔 signal → %s %s (qty=%.0f, conf=%.2f, mode=%s, ref=%.2f, tp=%s, sl=%s, her_target=%s, her_stop=%s)",

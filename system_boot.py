@@ -90,10 +90,19 @@ try:
 except (ValueError,TypeError):
     print("[FAIL] Private feed configuration invalid; check paper mode, loopback host, port and strong secret.")
     ok=False
-if has_patreon_static or has_patreon_refresh or has_discord or has_private_feed:
+has_email_relay=False
+try:
+    from lavish_core.feeds import email_relay
+    if email_relay.enabled():
+        email_relay.settings()
+        has_email_relay=True
+except (ValueError,TypeError):
+    print("[FAIL] Email relay configuration invalid; see docs/EMAIL_RELAY.md (user, app password, folder, creator).")
+    ok=False
+if has_patreon_static or has_patreon_refresh or has_discord or has_private_feed or has_email_relay:
     print("[ok] At least one authenticated-source configuration is present (connectivity is checked separately).")
 else:
-    print("[FAIL] No alert source configured: configure Patreon, a permitted Discord listener, or the private signed feed.")
+    print("[FAIL] No alert source configured: configure Patreon, the email relay, a permitted Discord listener, or the private signed feed.")
     ok=False
 
 trade_mode = os.getenv("TRADE_MODE", "dry").lower()
@@ -103,6 +112,36 @@ if trade_mode not in ("dry", "paper", "live"):
 else:
     print(f"[ok] TRADE_MODE={trade_mode}"
           + (" - will submit REAL orders with real money." if trade_mode == "live" else ""))
+
+# 2b. Settings that are dangerous with a broker attached. These only matter
+# in paper/live; dry runs (CI, local) are unaffected.
+if os.getenv("LIVE_TRADE") is not None:
+    # trade_agent.resolve_trade_mode() refuses to run with it; fail here
+    # instead of at the first flatten/emergency command.
+    print("[FAIL] LIVE_TRADE is set - it has been removed; delete it and use TRADE_MODE only.")
+    ok = False
+if trade_mode in ("paper", "live"):
+    if os.getenv("DISCORD_WEBHOOK_URL", "").strip():
+        print("[ok] DISCORD_WEBHOOK_URL is set (operator alerts).")
+    else:
+        # Without it every kill-switch, reconciliation and flatten alert is
+        # only printed to the journal, where nobody is watching.
+        print(f"[FAIL] DISCORD_WEBHOOK_URL is missing - required in {trade_mode} mode so halts and failures reach you.")
+        ok = False
+    if os.getenv("RISK_CHECK_FAIL_OPEN", "false").strip().lower() in ("1", "true", "yes", "on"):
+        if trade_mode == "live":
+            print("[FAIL] RISK_CHECK_FAIL_OPEN=true is not allowed in live mode (risk/market checks would pass when they error).")
+            ok = False
+        else:
+            print("[warn] RISK_CHECK_FAIL_OPEN=true - risk and market-hours checks pass when they error. Not valid for qualification evidence.")
+if trade_mode == "paper":
+    readiness = Path(os.getenv("LAVISH_PAPER_READINESS_FILE")
+                     or Path(__file__).resolve().parent / "data" / "paper-readiness.json")
+    if readiness.exists():
+        print(f"[ok] Paper approval file present at {readiness} (validated by the bot at startup).")
+    else:
+        print(f"[warn] No paper approval at {readiness} - the bot will start with NEW ENTRIES HALTED "
+              "(exits still run). See docs/PAPER_QUALIFICATION_RUNBOOK.md.")
 try:
     from lavish_core.utils.safety import check_trading_endpoint
     default = "https://sandbox.tradier.com/v1" if broker_provider == "tradier" else "https://paper-api.alpaca.markets"

@@ -21,3 +21,10 @@ def paper_boundary(tmp_path,monkeypatch):
  monkeypatch.setattr(th,'broker_get_position',lambda *a:{'qty':20})
  for n in ['watch_bracket_async','watch_and_exit_active_async','watch_and_exit_async','post_discord']:monkeypatch.setattr(th,n,Mock())
  submit=Mock(return_value={'status':'filled','order_id':'fake-paper','legs':[]});monkeypatch.setattr(th,'place_trade',submit);return submit
+@pytest.fixture(autouse=True)
+def default_entry_rules_pass(monkeypatch):
+ # Account-level caps (open positions, entries/day, late-session cutoffs)
+ # are covered by tests/test_entry_rules.py. These harnesses replay many
+ # entries on simulated clocks that carry no real close time, so the caps
+ # would mask the behaviour they exist to check. Not modelled here.
+ monkeypatch.setattr(th,'entry_rules_ok',lambda *a,**k:(True,'ok'))
