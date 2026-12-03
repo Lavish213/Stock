@@ -25,6 +25,47 @@ from lavish_core.db.hybrid_store import HybridStore, DEFAULT_DB, _positions_lock
 log = logging.getLogger("reconcile")
 
 RECONCILE_INTERVAL_SECONDS = float(os.getenv("RECONCILE_INTERVAL_SECONDS", "120"))
+# An entry whose submission outcome was ambiguous (timeout/5xx) is held as
+# submission_unknown. If the broker still has no order with that
+# client_order_id after this grace period, the order never existed: release
+# it so a single network blip cannot halt entries indefinitely. Alpaca only -
+# Tradier tags cannot prove absence (see trade_handler).
+UNKNOWN_SUBMISSION_GRACE_SECONDS = float(os.getenv("UNKNOWN_SUBMISSION_GRACE_SECONDS", "600"))
+
+
+def _age_seconds(ts) -> Optional[float]:
+    from datetime import timezone
+    if not isinstance(ts, datetime):
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - ts).total_seconds()
+
+
+def _resolve_absent_entry(store, local) -> bool:
+    """Release a buy entry the broker definitively never received."""
+    from lavish_core.trade.broker import BROKER_PROVIDER
+    meta = local.get("meta") or {}
+    if isinstance(meta, str):
+        meta = json.loads(meta or "{}")
+    age = _age_seconds(local.get("ts"))
+    if (BROKER_PROVIDER != "alpaca" or local.get("side") != "buy" or meta.get("exit_state")
+            or meta.get("broker_id") or local.get("status") not in ("submission_unknown", "pending_submit")
+            or age is None or age < UNKNOWN_SUBMISSION_GRACE_SECONDS):
+        return False
+    with _positions_lock:
+        current = store.fetchall('SELECT status FROM orders WHERE id=?', (local['id'],))
+        if not current or current[0][0] not in ("submission_unknown", "pending_submit"):
+            return False
+        if store.fetchall('SELECT 1 FROM fills WHERE order_id=? LIMIT 1', (local['id'],)):
+            return False
+        store.set_order_status(local["id"], "rejected")
+        store.release_entry(local.get("client_id"))
+    log.warning("reconcile: entry %s (%s) never reached the broker after %.0fs - released",
+                local.get("client_id"), local.get("symbol"), age)
+    post_discord(f"ℹ️ Reconciliation: the {local.get('symbol')} entry with an unknown outcome was never "
+                 f"received by the broker ({age:.0f}s later). Its reservation was released; no position exists.")
+    return True
 QTY_TOLERANCE = 1e-12
 
 # OCC symbol: TICKER + YYMMDD + C/P + strike*1000 zero-padded to 8 digits
@@ -177,6 +218,11 @@ def reconcile_pending_orders(store=None):
                 continue
             try:
                 remote = get_order_by_client_id(client_id)
+                if remote is None:
+                    # Definitive 404 from the broker (lookup errors raise).
+                    if _resolve_absent_entry(store, local):
+                        resolved += 1
+                    continue
                 if not isinstance(remote, dict) or not remote.get("id"):
                     continue
                 status = remote.get("status")

@@ -134,8 +134,12 @@ def _soft_quote(symbol: str) -> Optional[float]:
 @dataclass
 class RiskLimits:
     max_gross_exposure: float = 250000.0
-    max_pos_per_symbol: float = 5000.0
+    max_pos_per_symbol: float = 5000.0   # quantity (shares/contracts), NOT dollars
     max_leverage: float = 2.0
+    # Dollars per new entry (qty * price * multiplier). None = no per-trade
+    # cap. Written by the paper/live approval gates (tighten-only) and
+    # enforced atomically in HybridStore.reserve_entry for every entry path.
+    max_trade_notional: Optional[float] = None
 
 @dataclass
 class RiskContext:
@@ -160,6 +164,7 @@ def load_risk_limits(store: HybridStore) -> RiskLimits:
         max_gross_exposure=float(kv.get("max_gross_exposure", 250000.0)),
         max_pos_per_symbol=float(kv.get("max_pos_per_symbol", 5000.0)),
         max_leverage=float(kv.get("max_leverage", 2.0)),
+        max_trade_notional=(float(kv["max_trade_notional_usd"]) if "max_trade_notional_usd" in kv else None),
     )
 
 def ensure_risk_limits(store: HybridStore) -> None:
@@ -406,6 +411,7 @@ def place_trade(
     if side == "buy" and mode == "live":
         from lavish_core.trade.live_readiness import approved_entry_limits
         approved=approved_entry_limits(store,qty*ref_price,acct_equity,acct.get("id") or acct.get("account_number"))
+        limits.max_trade_notional=min(v for v in (limits.max_trade_notional, approved["max_trade_usd"]) if v is not None)
         limits.max_gross_exposure=min(limits.max_gross_exposure,approved["max_gross_exposure"])
 
     # Build risk ctx

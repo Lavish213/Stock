@@ -1,7 +1,8 @@
 # Phase 0 — Broker-Path Baseline (2026-11-13)
 
 > **Status update (same day):** P0-1, P0-2, P0-3 and P0-4 are fixed on this
-> branch. See section 5. P0-5 and P0-6 remain open.
+> branch. See section 5. P0-6 was fixed on 2026-12-03 (see
+> `docs/END_TO_END_AUDIT_20261203.md`). P0-5 remains open (low).
 
 Scope: read-only inventory of every code path that can reach a broker, how
 credentials and paper/live mode are selected, and the emergency controls.

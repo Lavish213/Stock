@@ -628,6 +628,9 @@ class HybridStore:
             pending = self.fetchall("SELECT symbol, qty, price, multiplier FROM risk_reservations")
             gross = sum(abs(q)*p*(100 if re.search(r"\d{6}[CP]\d{8}$", sym) else 1) for sym,q,p in positions)
             gross += sum(q*p*m for sym,q,p,m in pending)
+            trade_cap = getattr(limits, "max_trade_notional", None)
+            if trade_cap is not None and qty*price*multiplier > finite_number(trade_cap, positive=True):
+                return "max_trade_notional exceeded"
             held = sum(q for sym,q,p in positions if sym == symbol.upper())
             reserved = sum(q for sym,q,p,m in pending if sym == symbol.upper())
             if held + reserved + qty > max_qty:

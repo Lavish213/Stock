@@ -21,6 +21,7 @@ from lavish_core.trade.reconcile import mark_watched, unmark_watched
 from lavish_core.trade.portfolio_risk import check_correlation_ok
 from lavish_core.trade.pdt_guard import check_pdt_ok
 from lavish_core.trade.candle_gatekeeper import confirm_entry, ENABLED as GATEKEEPER_ENABLED
+from lavish_core.trade.broker_errors import BrokerOrderRejected
 from lavish_core.utils.alerts import post_discord
 
 log = get_logger("trade", log_dir="logs")
@@ -550,6 +551,7 @@ def _finish_option_entry(
     if TRADE_MODE == "live":
         from lavish_core.trade.live_readiness import approved_entry_limits
         approved=approved_entry_limits(store,qty*mid_price*100,equity,account.get("id") or account.get("account_number"))
+        limits.max_trade_notional=min(v for v in (limits.max_trade_notional, approved["max_trade_usd"]) if v is not None)
         limits.max_gross_exposure=min(limits.max_gross_exposure,approved["max_gross_exposure"])
     reservation=store.reserve_entry(client_id,contract["symbol"],qty,mid_price,limits,equity,multiplier=100)
     if reservation:
@@ -561,21 +563,33 @@ def _finish_option_entry(
         return True
     try:
         order = place_option_order(contract_symbol=contract["symbol"], side="buy", qty=qty, order_type="limit", limit_price=mid_price, client_order_id=client_id)
+    except BrokerOrderRejected as exc:
+        # Definitive refusal (HTTP 4xx): no order exists, so the reservation
+        # can be released and the alert may be retried.
+        log.warning("Options entry rejected by broker (%s) for %s", exc.status_code, contract["symbol"])
+        store.set_order_status(oid,"rejected")
+        store.release_entry(client_id)
+        return False
     except Exception:
+        # Ambiguous (timeout, dropped connection, 5xx): the order may have
+        # reached the broker. A lookup can miss an order that was accepted a
+        # moment ago, and the minute-bucketed client_id means a later retry
+        # would NOT be deduplicated by the broker - so "not found" is never
+        # treated as "rejected" here. The journal stays submission_unknown,
+        # the reservation stays held, reserve_entry refuses further buys of
+        # this contract, and reconcile_pending_orders resolves it (adopting
+        # a late order, or releasing it after a grace period with none).
         try:
             order = get_order_by_client_id(client_id)
         except Exception:
-            store.set_order_status(oid,"submission_unknown")
-            return True
-        if order is None and BROKER_PROVIDER == "tradier":
-            store.set_order_status(oid,"submission_unknown")
-            return True
-        if order is None:
-            store.set_order_status(oid,"rejected")
-            store.release_entry(client_id)
-            return False
+            order = None
         if not order:
             store.set_order_status(oid,"submission_unknown")
+            log.error("Options entry outcome unknown for %s (client_id=%s) - held for reconciliation",
+                      contract["symbol"], client_id)
+            post_discord(f"⚠️ Options entry for {contract['symbol']} timed out with an unknown outcome. "
+                         f"New buys of this contract are blocked until reconciliation confirms whether "
+                         f"the order exists at the broker.")
             return True
 
     if not isinstance(order,dict) or not order.get("id"):
@@ -677,6 +691,35 @@ def _finish_option_entry(
             log.info("Canceled unfilled remainder of partially-filled options order for %s.", contract["symbol"])
         except Exception as e:
             log.warning("Cancel of partially-filled options order remainder %s failed: %s", contract["symbol"], e)
+        # More contracts can fill between the last poll and the cancel taking
+        # effect. Re-read the order so the fill we journal and monitor is the
+        # final cumulative one, not the pre-cancel snapshot; otherwise the
+        # extra contracts would sit unmonitored until a reconcile sweep.
+        for _ in range(OPTIONS_FILL_POLL_ATTEMPTS):
+            try:
+                polled = broker_get_order(broker_oid)
+                if not isinstance(polled, dict):
+                    raise ValueError('Malformed option order poll')
+                verify_identity(dict(order, **polled), broker_oid)
+                refreshed_qty = finite_number(polled.get("filled_qty", filled_qty) or 0, nonnegative=True)
+                if (not refreshed_qty.is_integer() or refreshed_qty > qty or refreshed_qty < actual_qty
+                        or (polled.get("status") == 'filled' and refreshed_qty != qty)):
+                    raise ValueError('Option cumulative fill does not match request')
+                order = dict(order, **polled)
+                final_status = polled.get("status", final_status)
+                if refreshed_qty > actual_qty:
+                    actual_qty = refreshed_qty
+                    filled_qty_n = int(refreshed_qty)
+                    entry_price = finite_number(polled.get("filled_avg_price"), positive=True)
+                    entry_fee = finite_number(order.get('filled_fee', 0), nonnegative=True)
+            except ValueError:
+                return quarantine()
+            except Exception as e:
+                log.warning("Post-cancel poll failed for %s: %s", broker_oid, e)
+                break
+            if final_status in ('filled', 'canceled', 'expired', 'rejected'):
+                break
+            time.sleep(OPTIONS_FILL_POLL_INTERVAL_SEC)
 
     # Use the real fill price (slippage vs. the mid_price we sized/quoted
     # against) for both the exit-monitor's entry baseline and P&L, not the
