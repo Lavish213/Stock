@@ -36,6 +36,7 @@ import html
 import imaplib
 import os
 import re
+import select
 import ssl
 import sys
 import time
@@ -51,6 +52,7 @@ log = get_logger("email_relay", log_dir="logs")
 
 SOURCE = "patreon_email"
 MAX_MESSAGE_BYTES = 5 * 1024 * 1024
+PUSH_WAIT_SECONDS = 60.0
 _TRUE = ("1", "true", "yes", "on")
 
 _FOOTER_MARKERS = re.compile(
@@ -75,6 +77,7 @@ def settings() -> Dict[str, Any]:
         "authserv": os.getenv("EMAIL_RELAY_AUTHSERV", "mx.google.com").strip().lower(),
         "max_age": float(os.getenv("EMAIL_RELAY_MAX_ALERT_AGE_SECONDS", "900")),
         "poll_seconds": float(os.getenv("EMAIL_RELAY_POLL_SECONDS", "20")),
+        "push": os.getenv("EMAIL_RELAY_PUSH", "true").strip().lower() in _TRUE,
         "execute": os.getenv("EMAIL_RELAY_EXECUTE", "false").strip().lower() in _TRUE,
     }
     if not s["host"] or not s["user"] or not s["password"] or not s["folder"]:
@@ -331,6 +334,64 @@ class ImapMailbox:
         raise RuntimeError("IMAP fetch returned no body")
 
 
+    def supports_push(self) -> bool:
+        return self.conn is not None and "IDLE" in self.conn.capabilities
+
+    def wait_for_mail(self, seconds: float) -> bool:
+        """Hold the line open (IMAP IDLE) and return True as soon as mail arrives."""
+        conn = self.conn
+        tag = conn._new_tag()
+        conn.send(tag + b" IDLE\r\n")
+        new = False
+        while True:
+            line = conn.readline()
+            if not line:
+                raise imaplib.IMAP4.abort("connection closed")
+            if line.startswith(b"+"):
+                break
+            if line.startswith(tag):
+                raise RuntimeError("IMAP server refused IDLE")
+            new = new or _announces_mail(line)
+        deadline = time.monotonic() + seconds
+        while not new:
+            if not _buffered(conn):
+                left = deadline - time.monotonic()
+                if left <= 0 or not select.select([conn.sock], [], [], left)[0]:
+                    break
+                if _buffered(conn) is None:
+                    continue
+            line = conn.readline()
+            if not line or line.upper().startswith(b"* BYE"):
+                raise imaplib.IMAP4.abort("connection closed")
+            new = _announces_mail(line)
+        conn.send(b"DONE\r\n")
+        while True:
+            line = conn.readline()
+            if not line:
+                raise imaplib.IMAP4.abort("connection closed")
+            if line.startswith(tag):
+                return new
+            new = new or _announces_mail(line)
+
+
+def _announces_mail(line: bytes) -> bool:
+    return bool(re.match(rb"\* \d+ (?:EXISTS|RECENT)\b", line, re.I))
+
+
+def _buffered(conn) -> Optional[bool]:
+    """True: a line can be read. False: nothing buffered. None: only part of a TLS record."""
+    old = conn.sock.gettimeout()
+    conn.sock.settimeout(0)
+    try:
+        return bool(conn.file.peek(1))
+    except ssl.SSLWantReadError:
+        return None
+    except BlockingIOError:
+        return False
+    finally:
+        conn.sock.settimeout(old)
+
+
 def _quote(folder: str) -> str:
     return '"' + folder.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
@@ -393,6 +454,8 @@ def poll_once(mailbox, journal: RelayJournal, s: Dict[str, Any], *, notify: Call
         # forged email must not be able to pre-claim a genuine one's id.
         mid = parsed["message_id"] if parsed["ok"] else f"uid:{mailbox.uidvalidity}:{uid}"
         digest = hashlib.sha256(raw[:MAX_MESSAGE_BYTES]).hexdigest()
+        if parsed["ok"]:
+            log.info("Creator email read %.0f s after it was sent", parsed["age_seconds"])
         if not parsed["ok"]:
             status, reason = "ignored", parsed["reason"]
         elif s["execute"]:
@@ -442,10 +505,17 @@ def run_loop() -> None:
     store = HybridStore(duckdb_path=str(DEFAULT_DB))
     journal = RelayJournal(store)
     while True:
+        pushed = False
         try:
             if mailbox.conn is None:
                 mailbox.connect()
+                log.info("Email relay connected (%s)", "instant push" if s["push"] and mailbox.supports_push()
+                         else f"checking every {s['poll_seconds']:g}s")
             poll_once(mailbox, journal, s, notify=post_discord, handle=handle_alert_text)
+            if s["push"] and mailbox.supports_push():
+                WORKER_HEALTH.beat("email-relay")
+                mailbox.wait_for_mail(PUSH_WAIT_SECONDS)
+                pushed = True
             failures = 0
         except Exception as exc:
             failures += 1
@@ -455,7 +525,8 @@ def run_loop() -> None:
                 post_discord(f"🚨 Email alert relay failing ({type(exc).__name__}: {str(exc)[:120]}); "
                              "creator alerts may be missed until it recovers.")
         WORKER_HEALTH.beat("email-relay")
-        time.sleep(s["poll_seconds"])
+        if not pushed:
+            time.sleep(s["poll_seconds"])
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────

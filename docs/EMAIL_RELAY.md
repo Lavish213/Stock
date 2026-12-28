@@ -83,8 +83,14 @@ A crash in the middle of handing an alert to the broker halts new entries
   mailbox Patreon actually sends to. A non-Gmail mailbox needs
   `EMAIL_RELAY_IMAP_HOST` and `EMAIL_RELAY_AUTHSERV` set to that provider's
   values.
-- **Speed:** Patreon emails usually arrive within a minute or two of the post,
-  and the relay checks every 20 s. Expect alerts 1–3 minutes after she posts.
+- **Speed:** the relay keeps the line to the mailbox open (IMAP IDLE), so the
+  mail server tells it about new mail right away. If the server can't do that,
+  or `EMAIL_RELAY_PUSH=false`, it checks every `EMAIL_RELAY_POLL_SECONDS`.
+  What's left is Patreon's own delay in sending the email. Each read logs
+  "Creator email read N s after it was sent".
+- **Previews:** Patreon sends preview-only emails for text posts unless the
+  creator picks "Show full post". Run `--check` on a real email first. If her
+  emails are previews, the relay can tell you she posted but can't trade.
   The entry's price-drift check (3%) still protects against a stale fill.
 - **Privacy:** the relay never stores or logs the password. The approval
   binding records a hash of the mailbox address, the label and the creator
