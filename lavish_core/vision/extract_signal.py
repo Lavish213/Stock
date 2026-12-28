@@ -10,6 +10,8 @@ from typing import Dict, Any, List, Tuple, Optional
 
 from rapidfuzz import process, fuzz
 
+from lavish_core.trading.creator_language import EXTRA_TICKERS, WORD_TICKERS, with_tickers
+
 # cv2/PIL/pytesseract are only needed for the image-OCR path (ocr_image/
 # parse_image). Text-only alert parsing (parse_text/parse_alert with no
 # image) shouldn't require installing OpenCV + Tesseract just to read a
@@ -52,6 +54,8 @@ if TICKERS_CSV.exists():
     except Exception:
         pass
 
+_TICKERS_FROM_FILE = bool(KNOWN_TICKERS)
+
 # Fall back to the same env-configurable whitelist used by the Patreon/vision
 # parsers, so a signal source with no tickers.csv doesn't silently fall back
 # to "any all-caps word is a ticker" (the bug that produced garbage trades
@@ -70,6 +74,16 @@ if not KNOWN_TICKERS:
         ).split(",")
         if s.strip()
     }
+
+FUZZY_TICKERS = set(KNOWN_TICKERS)
+if not os.getenv("WHITELIST_TICKERS") and not _TICKERS_FROM_FILE:
+    KNOWN_TICKERS |= EXTRA_TICKERS
+
+
+def ticker_words(text: str) -> set:
+    return {w.upper() for w in re.findall(r"\b[A-Za-z]{1,8}\b", with_tickers(text))
+            if w.upper() in KNOWN_TICKERS and (w.isupper() or (len(w) >= 3 and w.upper() not in WORD_TICKERS))}
+
 
 # Common English/trading-boilerplate words that fuzzy-match a real
 # whitelisted ticker at or above MIN_TICKER_SCORE (75) in
@@ -252,7 +266,8 @@ def _best_ticker_candidate(text: str, anchor_pos: Optional[int] = None) -> Tuple
     # so only relax casing there; 2-letter tokens keep the original
     # ALL-CAPS-only requirement, which is what actually protects a real
     # short ticker like "MU" from "am"/"go"/"is"/"on"/"to"-style noise.
-    caps = [(m.group().upper(), m.start()) for m in re.finditer(r"\b[A-Za-z]{3,5}\b", text)]
+    caps = [(m.group().upper(), m.start()) for m in re.finditer(r"\b[A-Za-z]{3,5}\b", text)
+            if m.group().isupper() or m.group().upper() not in WORD_TICKERS]
     caps += [(m.group(), m.start()) for m in re.finditer(r"\b[A-Z]{2}\b", text)]
     caps = [(c, pos) for c, pos in caps if c not in TICKER_STOPWORDS]
     if KNOWN_TICKERS:
@@ -278,7 +293,12 @@ def _best_ticker_candidate(text: str, anchor_pos: Optional[int] = None) -> Tuple
         for c, pos in caps:
             if len(c) < 2:
                 continue
-            match, score, _ = process.extractOne(c, KNOWN_TICKERS, scorer=fuzz.WRatio)
+            if c in KNOWN_TICKERS:
+                candidates.append((100, pos, c))
+                continue
+            if not FUZZY_TICKERS:
+                continue
+            match, score, _ = process.extractOne(c, FUZZY_TICKERS, scorer=fuzz.WRatio)
             if match and score >= MIN_TICKER_SCORE:
                 candidates.append((int(score), pos, match))
         if not candidates:
@@ -452,6 +472,7 @@ def _find_stop(text: str) -> Optional[float]:
 
 def _extract(text: str, img_path: Path) -> Dict[str, Any]:
     now = datetime.now()
+    text = with_tickers(text)
     strike, side, anchor_pos = _find_strike_and_side(text)
     if side is None:
         side = _find_side(text)  # plain-text fallback, no strike+side pairing found
@@ -479,7 +500,7 @@ def _extract(text: str, img_path: Path) -> Dict[str, Any]:
     # extraction, but cannot authorize one trade from a multi-ticker post.
     exact_tickers = {m.group().upper() for m in re.finditer(r"\b[A-Za-z]{2,6}\b", text)
                      if m.group().upper() in KNOWN_TICKERS
-                     and (len(m.group()) >= 3 or m.group().isupper())}
+                     and (m.group().isupper() or (len(m.group()) >= 3 and m.group().upper() not in WORD_TICKERS))}
     conflicts = ["ticker"] if len(exact_tickers) > 1 else []
     pairs = _explicit_option_pairs(text)
     if len({pair[0] for pair in pairs}) > 1:

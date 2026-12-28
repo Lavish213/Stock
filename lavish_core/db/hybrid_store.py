@@ -144,6 +144,7 @@ SCHEMA_SQL: List[str] = [
     # (epoch) so a restart neither trims twice nor applies a request to a
     # newer position in the same contract.
     "CREATE TABLE IF NOT EXISTS scale_outs (symbol TEXT, epoch TEXT, done_at TIMESTAMP, PRIMARY KEY(symbol, epoch))",
+    "CREATE TABLE IF NOT EXISTS position_peaks (symbol TEXT, epoch TEXT, pct DOUBLE NOT NULL, PRIMARY KEY(symbol, epoch))",
     # Creator conditional setups ("break and hold above X") waiting for the
     # market to confirm them. See lavish_core/trading/armed_setups.py.
     "CREATE TABLE IF NOT EXISTS armed_setups (id TEXT PRIMARY KEY, ticker TEXT, side TEXT, strike DOUBLE, expiry TEXT, direction TEXT, level DOUBLE, signal TEXT, armed_at TEXT, expires_at TEXT, status TEXT, detail TEXT)",
@@ -486,6 +487,19 @@ class HybridStore:
         if not epoch or epoch is ...:
             return False
         return bool(self.fetchall("SELECT 1 FROM scale_outs WHERE symbol=? AND epoch=?", (symbol.upper(), epoch)))
+
+    def save_position_peak(self, symbol: str, epoch: str, pct: float) -> None:
+        if not epoch or epoch is ...:
+            return
+        self.execute("INSERT INTO position_peaks VALUES (?,?,?) ON CONFLICT(symbol, epoch) DO UPDATE SET "
+                     "pct=greatest(position_peaks.pct, excluded.pct)",
+                     (symbol.upper(), epoch, finite_number(pct)))
+
+    def get_position_peak(self, symbol: str, epoch) -> Optional[float]:
+        if not epoch or epoch is ...:
+            return None
+        rows = self.fetchall("SELECT pct FROM position_peaks WHERE symbol=? AND epoch=?", (symbol.upper(), epoch))
+        return float(rows[0][0]) if rows else None
 
     def request_exit(self, symbol: str, fraction: float, reference: str = "") -> Optional[str]:
         """Queue a creator-requested trim/close for the CURRENT lifecycle.

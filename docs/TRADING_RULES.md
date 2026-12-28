@@ -23,6 +23,8 @@ long"*.
 |---|---|
 | Complete option alert: ticker, CALL/PUT, strike, expiry | Enters, after every gate in §4 |
 | Conditional: "if it breaks and holds above X, the Y calls" (or "reclaim A–B and hold above") **with** a complete contract | **Arms** the setup and waits; see §2 |
+| Any complete contract with a price level ("over $235 I like the $240 calls", "AMD loses $475, $470 puts") | Treated as conditional: arms and waits. Never bought immediately. A level that contradicts the contract, two levels, or an unexplained price near the strike is refused. |
+| Company names (Tesla, Google, Intel) | Read as their tickers (`lavish_core/trading/creator_language.py`) |
 | Conditional without a contract or a single clear level | Held for review. No trade. |
 | Recap, teaser ("link in bio"), flow/whale note, macro note | Ignored |
 | Negated or hedged ("don't", "maybe", "watch only", "cancelled", a question) | Ignored |
@@ -88,6 +90,23 @@ twice. Switch: `OPTIONS_SCALE_OUT_ENABLED` (true).
 | Trailing stop | Armed at +30%; exits after a 20% give-back from the high |
 | Expiry day | Forced close 30 min before the bell |
 | Max hold | 8 hours, then forced close |
+
+**Exit profiles** (`OPTIONS_EXIT_PROFILE`)
+
+| Setting | `tight` (default) | `patient` |
+|---|---|---|
+| Max hold | 8 hours | 13 calendar days, counted from the entry even after a restart |
+| Premium stop loss | -50% | Off. Her stated stop still closes everything. The most a trade can lose is what it cost. |
+| Trailing stop | +30% / 20% | Off |
+| Scale-out | 80% at +20% or her target | 50% at +100% or her target |
+| Runner stop | Breakeven | Off |
+
+Any single `OPTIONS_*` value set in `.env` overrides the profile, so remove the
+old ones to use `patient`. In `patient` mode the monitor does nothing while the
+market is closed. Simulations on data not used for tuning (2024 to 2026, and
+2006 to 2017) show `patient` pays off only when the direction of her calls is
+right about 60 to 70% of the time or more, and about a quarter of trades lose
+everything. Neither profile makes money on picks with no edge.
 
 ## 4. Account rules (the bot's own; `lavish_core/trade/entry_rules.py` and existing modules)
 

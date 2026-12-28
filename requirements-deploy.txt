@@ -35,7 +35,7 @@ python-dotenv==1.2.4          # .env loading (run_ingest.py, system_boot.py)
 # not just this Python wrapper - see DEPLOY.md.
 pytesseract==0.3.13
 opencv-python-headless==5.0.0.93   # -headless: no GUI/X11 deps, the correct choice for a VPS
-pillow==12.3.0
+pillow==13.0.0
 
 # Used by the reporting tools (track_record.py, wsb_basket.py,
 # ml/backtester.py) for historical price lookups - not imported by

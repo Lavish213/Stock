@@ -50,12 +50,23 @@ from lavish_core.utils.safety import finite_number
 log = logging.getLogger("options_exit_monitor")
 
 POLL_INTERVAL_SEC = float(os.getenv("OPTIONS_EXIT_POLL_INTERVAL_SEC", "5"))
-MAX_MONITOR_HOURS = float(os.getenv("OPTIONS_EXIT_MAX_MONITOR_HOURS", "8"))
+EXIT_PROFILES = {
+    "tight": {"hours": "8", "stop": "0.50", "trigger": "0.30", "drawdown": "0.20",
+              "fraction": "0.80", "gain": "0.20", "breakeven": "true"},
+    "patient": {"hours": "312", "stop": "1.00", "trigger": "9", "drawdown": "9",
+                "fraction": "0.50", "gain": "1.00", "breakeven": "false"},
+}
+EXIT_PROFILE = os.getenv("OPTIONS_EXIT_PROFILE", "tight").strip().lower()
+if EXIT_PROFILE not in EXIT_PROFILES:
+    raise ValueError("OPTIONS_EXIT_PROFILE must be tight or patient")
+_PROFILE = EXIT_PROFILES[EXIT_PROFILE]
+MAX_MONITOR_HOURS = float(os.getenv("OPTIONS_EXIT_MAX_MONITOR_HOURS", _PROFILE["hours"]))
+MARKET_CHECK_SEC = 60.0
 
 # Our own guardrails - always active, independent of anything she posts.
-OUR_STOP_LOSS_PCT = float(os.getenv("OPTIONS_OWN_STOP_LOSS_PCT", "0.50"))       # exit if premium down 50%
-OUR_TRAIL_TRIGGER_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_TRIGGER_PCT", "0.30"))  # start trailing once up 30%
-OUR_TRAIL_DRAWDOWN_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_DRAWDOWN_PCT", "0.20"))  # give back at most 20% off the high
+OUR_STOP_LOSS_PCT = float(os.getenv("OPTIONS_OWN_STOP_LOSS_PCT", _PROFILE["stop"]))       # exit if premium down 50%
+OUR_TRAIL_TRIGGER_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_TRIGGER_PCT", _PROFILE["trigger"]))  # start trailing once up 30%
+OUR_TRAIL_DRAWDOWN_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_DRAWDOWN_PCT", _PROFILE["drawdown"]))  # give back at most 20% off the high
 EXPIRY_FORCE_CLOSE_MINUTES = float(os.getenv("OPTIONS_EXPIRY_FORCE_CLOSE_MINUTES", "30"))
 
 # Scale-out, modelled on how the creator manages her own trades: at her
@@ -65,9 +76,9 @@ EXPIRY_FORCE_CLOSE_MINUTES = float(os.getenv("OPTIONS_EXPIRY_FORCE_CLOSE_MINUTES
 # The runner's stop moves to breakeven, so a winner can't turn into a loss;
 # trailing/expiry/her-stop guardrails keep running on it.
 SCALE_OUT_ENABLED = os.getenv("OPTIONS_SCALE_OUT_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
-SCALE_OUT_FRACTION = float(os.getenv("OPTIONS_SCALE_OUT_FRACTION", "0.80"))
-SCALE_OUT_GAIN_PCT = float(os.getenv("OPTIONS_SCALE_OUT_GAIN_PCT", "0.20"))
-RUNNER_BREAKEVEN_STOP = os.getenv("OPTIONS_RUNNER_BREAKEVEN_STOP", "true").strip().lower() in ("1", "true", "yes", "on")
+SCALE_OUT_FRACTION = float(os.getenv("OPTIONS_SCALE_OUT_FRACTION", _PROFILE["fraction"]))
+SCALE_OUT_GAIN_PCT = float(os.getenv("OPTIONS_SCALE_OUT_GAIN_PCT", _PROFILE["gain"]))
+RUNNER_BREAKEVEN_STOP = os.getenv("OPTIONS_RUNNER_BREAKEVEN_STOP", _PROFILE["breakeven"]).strip().lower() in ("1", "true", "yes", "on")
 
 
 def scale_out_qty(qty: int, fraction: float) -> int:
@@ -125,6 +136,20 @@ def _minutes_to_close() -> Optional[float]:
         return None
 
 
+def _held_seconds(contract_symbol: str) -> float:
+    from lavish_core.trade.reconcile import _find_latest_entry_time, _age_seconds
+    age = _age_seconds(_find_latest_entry_time(contract_symbol))
+    return max(0.0, age or 0.0)
+
+
+def _market_open() -> bool:
+    try:
+        return bool(get_clock().get("is_open", True))
+    except Exception as exc:
+        log.warning("Could not read market clock (%s); monitoring as if open", type(exc).__name__)
+        return True
+
+
 def watch_and_exit(
     underlying_symbol: str,
     contract_symbol: str,
@@ -150,7 +175,9 @@ def watch_and_exit(
     stop_underlying); a PUT is the reverse.
     """
     is_call = option_side.lower().startswith("c")
-    deadline = time.time() + MAX_MONITOR_HOURS * 3600
+    multi_day = MAX_MONITOR_HOURS > 24
+    deadline = time.time() + MAX_MONITOR_HOURS * 3600 - (_held_seconds(contract_symbol) if multi_day else 0.0)
+    market_open, market_checked = True, None
     high_water_pct = 0.0
     trailing_active = False
     consecutive_failures = 0
@@ -269,6 +296,24 @@ def watch_and_exit(
     except Exception:
         runner = False
 
+    if multi_day:
+        try:
+            high_water_pct = max(high_water_pct, _plan("get_position_peak") or 0.0)
+        except Exception as exc:
+            log.warning("%s: could not read saved high (%s)", contract_symbol, type(exc).__name__)
+
+    def _expired():
+        return expiry is not None and date.today() > expiry
+
+    def _session_closed():
+        nonlocal market_open, market_checked
+        if not multi_day or _expired():
+            return False
+        now = time.time()
+        if market_checked is None or now - market_checked >= MARKET_CHECK_SEC:
+            market_open, market_checked = _market_open(), now
+        return not market_open
+
     def _start_trim(sell_qty, reason):
         nonlocal pending_trim
         log.info("%s: %s - selling %d of %d contracts, keeping a runner.", contract_symbol, reason, sell_qty, qty_now)
@@ -292,8 +337,11 @@ def watch_and_exit(
     loop_errors = 0
     latched_reason = resume_exit_reason
     latched_underlying_price = resume_underlying_price
-    while time.time() < deadline:
+    while time.time() < deadline or (latched_reason is None and pending_trim is None and _session_closed()):
         try:
+            if pending_trim is None and exit_state.pending is None and not exit_state.unknown and _session_closed():
+                time.sleep(POLL_INTERVAL_SEC)
+                continue
             triggered_reason: Optional[str] = latched_reason
             underlying_price = latched_underlying_price if latched_reason else latest_quote(underlying_symbol)
 
@@ -328,12 +376,17 @@ def watch_and_exit(
                 premium = _option_limit_price(contract_symbol)
                 if premium is not None and entry_price > 0:
                     pnl_pct = (premium - entry_price) / entry_price
+                    if multi_day and pnl_pct >= high_water_pct + 0.01:
+                        try:
+                            _plan("save_position_peak", pnl_pct)
+                        except Exception as exc:
+                            log.warning("%s: could not save high (%s)", contract_symbol, type(exc).__name__)
                     high_water_pct = max(high_water_pct, pnl_pct)
                     if not trailing_active and high_water_pct >= OUR_TRAIL_TRIGGER_PCT:
                         trailing_active = True
                         log.info("%s: trailing stop armed at high-water +%.1f%%", contract_symbol, high_water_pct * 100)
 
-                    if pnl_pct <= -OUR_STOP_LOSS_PCT:
+                    if OUR_STOP_LOSS_PCT < 1 and pnl_pct <= -OUR_STOP_LOSS_PCT:
                         triggered_reason = "our_stop_loss"
                     elif runner and RUNNER_BREAKEVEN_STOP and pnl_pct <= 0:
                         triggered_reason = "runner_breakeven_stop"
@@ -342,6 +395,9 @@ def watch_and_exit(
                     elif (SCALE_OUT_ENABLED and not runner and not scale_out_blocked
                           and target_underlying is None and pnl_pct >= SCALE_OUT_GAIN_PCT):
                         triggered_reason = _scale_or_exit("our_take_profit", SCALE_OUT_FRACTION)
+
+            if triggered_reason is None and pending_trim is None and multi_day and _expired():
+                triggered_reason = "expiry_force_close"
 
             # --- forced close near expiration, regardless of P&L ---
             if triggered_reason is None and pending_trim is None and expiry is not None and datetime.now(timezone.utc).date() >= expiry:

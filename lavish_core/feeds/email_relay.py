@@ -347,10 +347,10 @@ def _download_images(message_id: str, urls: List[str]):
 def dispatch(parsed: Dict[str, Any], *, notify: Callable[[str], None], handle: Callable[..., Any],
              download: Callable = _download_images) -> str:
     """Run one authenticated, fresh email through the normal alert pipeline."""
-    from lavish_core.vision.extract_signal import KNOWN_TICKERS
+    from lavish_core.vision.extract_signal import ticker_words
     text, images = parsed["text"], parsed["images"]
     excerpt = " ".join(text.split())[:200]
-    symbols = {w.upper() for w in re.findall(r"\b[A-Za-z]{1,8}\b", text) if w.upper() in KNOWN_TICKERS}
+    symbols = ticker_words(text)
     if len(images) > 1:
         notify(f"⚠️ Email alert has {len(images)} trade images; not guessing which one. Review: {excerpt}")
         return "multiple_images"

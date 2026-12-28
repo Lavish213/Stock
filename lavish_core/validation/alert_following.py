@@ -35,6 +35,7 @@ class RealClock:
         self.epoch=time.time();self.started=time.monotonic();self.monitor_started=None
     @property
     def elapsed(self):return time.monotonic()-self.started
+    def monotonic(self):return time.monotonic()
     def time(self):return self.epoch+self.elapsed
     def sleep(self,seconds):
         if self.elapsed>20:raise AssertionError('Real-time simulation exceeded 20 seconds')

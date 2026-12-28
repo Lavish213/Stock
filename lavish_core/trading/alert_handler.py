@@ -18,6 +18,7 @@ from lavish_core.trading.trade_handler import execute_trade_from_post
 from lavish_core.utils.alerts import post_discord
 from lavish_core.feeds.research_context import classify, research_source, ResearchJournal
 from lavish_core.trading.creator_exits import route_exit_post
+from lavish_core.trading.creator_language import entry_text, entry_trigger, not_a_call, unexplained_level, with_tickers, without_page_buttons
 
 log = get_logger("alert_handler", log_dir="logs")
 
@@ -84,6 +85,8 @@ def _nonactionable(text):
     if any(unicodedata.category(character) == 'Cf' for character in (text or '')):
         return True
     normalized = " ".join((text or "").lower().split())
+    if not_a_call(normalized) or any(entry_trigger(normalized)) or unexplained_level(normalized):
+        return True
     # There is no scheduler or conditional-order contract in this router.
     # A source timestamp proves freshness, not that "tomorrow" means now.
     return "?" in normalized or bool(re.search(
@@ -112,6 +115,8 @@ def _conditional_blocked(text) -> bool:
     if any(unicodedata.category(character) == 'Cf' for character in (text or '')):
         return True
     normalized = " ".join((text or "").lower().split())
+    if not_a_call(normalized):
+        return True
     return "?" in normalized or bool(re.search(
         r"\b(do not|don't|don’t|never|no entry|no trade|watch only|might|maybe|should i|cancel(?:ed|led)?|"
         r"ignore|disregard|stay out|was wrong|was a mistake|failed entry|not yet|hold off|skip|"
@@ -136,6 +141,7 @@ def _equity_action_from_text(text: str) -> Optional[str]:
     # exist, both are word characters).
     if _nonactionable(text):
         return None
+    text = without_page_buttons(text)
     # This path opens longs or fully closes a verified long. It has no
     # contract for shorts, covers, or source-directed partial quantities.
     # Never turn "trim half" into liquidation of the entire holding.
@@ -261,9 +267,11 @@ def handle_alert_text(
         # fails, propagate failure so a durable source can retry safely.
         ResearchJournal(journal_path).record(text=text, source=source, post_id=post_id,
                                             published_at=published_at, source_url=source_url)
-    tags = classify(text)
+    text = with_tickers(text)
     if not research_source(source) and _route_exit(text, source):
         return
+    text = entry_text(text)
+    tags = classify(text)
     if research_source(source) or tags['kind'] in ('progress_update', 'macro_context', 'flow_context', 'position_management'):
         log.info('[%s] Retained/review-only context: %s', source, tags['kind'])
         return

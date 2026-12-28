@@ -20,6 +20,8 @@ from __future__ import annotations
 import re
 from typing import Callable, Dict, List, Optional
 
+from lavish_core.trading.creator_language import with_tickers
+
 TAKE_PROFITS_DEFAULT_FRACTION = 0.85
 
 _PCT = r"\$?(\d{1,3}(?:\.\d+)?)\s*%"
@@ -28,10 +30,13 @@ _PARTIAL_RE = re.compile(rf"\b{_SELL}\s+(?:out\s+)?(?:of\s+)?{_PCT}", re.I)
 _PROFIT_PCT_RE = re.compile(rf"\btake\s+{_PCT}\s+(?:of\s+)?(?:your\s+)?profits?", re.I)
 _HALF_RE = re.compile(rf"\b{_SELL}\s+(half|a\s+quarter|a\s+third)\b", re.I)
 _FULL_RE = re.compile(
-    r"\b(?:stc|sell\s+to\s+close|sell\s+(?:it\s+)?(?:all|everything)|close\s+(?:it|out|the\s+(?:trade|position))|"
-    r"exit\s+(?:the\s+)?(?:trade|position|now)|stopped\s+out|cut\s+(?:it|the\s+trade)|"
+    r"\b(?:stc|sell\s+to\s+close|sell\s+(?:it\s+)?(?:all|everything)|close\s+(?:it|out|(?:the|your|my|our)\s+(?:\$?[A-Z]{1,5}\s+)?(?:trade|position|calls?|puts?|contracts?))|"
+    r"exit\s+(?:the\s+)?(?:trade|position|now)|stopped\s+out|stop(?:\s+loss)?\s+(?:was\s+|got\s+|is\s+|just\s+)?(?:hit|triggered)|hit\s+(?:our|my|the|your)\s+stop(?:\s+loss)?|cut\s+(?:it|the\s+trade)|"
     r"(?:trade|position)\s+(?:is\s+)?closed(?!\s+(?:green|red|up|down|higher|lower|flat|at\b))|"
     r"call\s+it\s+a\s+(?:day|week))\b", re.I)
+_OUT_OF_RE = re.compile(r"\b(?i:i['’]?m|i\s+am|we['’]?re|we\s+are)\s+(?i:all\s+)?(?i:out\s+of)\s+\$?[A-Z]{2,5}\b")
+_NO_STOP = re.compile(r"\bno\s*$", re.I)
+_NOT_EXITED = re.compile(r"\b(?:not|never|almost|nearly|haven't|hasn't|didn't|wasn't|unless|until|yesterday|last\s+week)\b", re.I)
 _TAKE_PROFITS_RE = re.compile(r"\btake\s+(?:your\s+)?profits?\b", re.I)
 _CONDITIONAL_BEFORE = re.compile(r"\b(?:if|when|once|then|after\s+it|should\s+it)\b", re.I)
 _TRIGGER_AFTER = re.compile(r"^\W*(?:at|near|above|below|over|under)\s+\$?\d|^[^.!?]{0,30}\b(?:when|if|once)\b", re.I)
@@ -53,7 +58,7 @@ def _immediate(sentence: str, match: re.Match) -> bool:
 def exit_fraction(text: str) -> Optional[float]:
     """Fraction (0,1] of the position her post says to sell now, else None."""
     found: Optional[float] = None
-    for sentence in _SENTENCE.findall(" ".join((text or "").split()).replace(" . ", ". ")):
+    for sentence in _SENTENCE.findall(" ".join(with_tickers(text).split()).replace(" . ", ". ")):
         for regex in (_PARTIAL_RE, _PROFIT_PCT_RE):
             for m in regex.finditer(sentence):
                 pct = float(m.group(1))
@@ -62,8 +67,10 @@ def exit_fraction(text: str) -> Optional[float]:
         for m in _HALF_RE.finditer(sentence):
             if _immediate(sentence, m):
                 found = max(found or 0, _FRACTION_WORDS[" ".join(m.group(1).lower().split())])
-        for m in _FULL_RE.finditer(sentence):
-            if _immediate(sentence, m):
+        for m in (*_FULL_RE.finditer(sentence), *_OUT_OF_RE.finditer(sentence)):
+            if _immediate(sentence, m) and not (re.match(r"(?:stop|hit|i|we)", m.group(), re.I)
+                                                and _NOT_EXITED.search(sentence[max(0, m.start() - 25):m.start()] + " " + sentence[m.end():])) \
+                    and not _NO_STOP.search(sentence[:m.start()]):
                 return 1.0
         if found is None:
             for m in _TAKE_PROFITS_RE.finditer(sentence):
@@ -74,6 +81,7 @@ def exit_fraction(text: str) -> Optional[float]:
 
 def named_tickers(text: str, held: List[str]) -> List[str]:
     out = []
+    text = with_tickers(text)
     for ticker in held:
         t = re.escape(ticker)
         if re.search(rf"(?<![A-Za-z$])\${t}\b|(?<![A-Za-z]){t}(?![A-Za-z])", text or ""):
