@@ -409,6 +409,12 @@ def poll_once(mailbox, journal: RelayJournal, s: Dict[str, Any], *, notify: Call
         elif not s["execute"]:
             notify(f"📧 [review mode] Creator email received ({len(parsed['images'])} image(s)): "
                    f"{' '.join(parsed['text'].split())[:300]}")
+            from lavish_core.reporting import alert_tracker
+            if alert_tracker.active():
+                try:
+                    dispatch(parsed, notify=notify, handle=lambda **kw: handle(**kw, track_only=True), download=download)
+                except Exception as exc:
+                    log.warning("Could not track reviewed email (%s)", type(exc).__name__)
             outcomes.append("review")
         else:
             try:

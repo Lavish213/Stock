@@ -17,8 +17,9 @@ from lavish_core.vision.extract_signal import parse_alert, has_hedge_language, H
 from lavish_core.trading.trade_handler import execute_trade_from_post
 from lavish_core.utils.alerts import post_discord
 from lavish_core.feeds.research_context import classify, research_source, ResearchJournal
+from lavish_core.reporting import alert_tracker
 from lavish_core.trading.creator_exits import route_exit_post
-from lavish_core.trading.creator_language import entry_text, entry_trigger, not_a_call, unexplained_level, with_tickers, without_page_buttons
+from lavish_core.trading.creator_language import entry_text, entry_trigger, not_a_call, posted_premium, unexplained_level, with_tickers, without_page_buttons
 
 log = get_logger("alert_handler", log_dir="logs")
 
@@ -252,6 +253,7 @@ def handle_alert_text(
     post_id: Optional[str] = None,
     published_at: Optional[str] = None,
     source_url: Optional[str] = None,
+    track_only: bool = False,
 ) -> None:
     """
     Core logic, independent of which source called it: parse an alert
@@ -268,7 +270,9 @@ def handle_alert_text(
         ResearchJournal(journal_path).record(text=text, source=source, post_id=post_id,
                                             published_at=published_at, source_url=source_url)
     text = with_tickers(text)
-    if not research_source(source) and _route_exit(text, source):
+    if not research_source(source):
+        alert_tracker.observe_exit(text)
+    if not research_source(source) and not track_only and _route_exit(text, source):
         return
     text = entry_text(text)
     tags = classify(text)
@@ -300,10 +304,12 @@ def handle_alert_text(
     if image_path and journal_path:
         ResearchJournal(journal_path).record(text=instructions, source=source, post_id=post_id,
                                             published_at=published_at, source_url=source_url)
-    if image_path and _route_exit(instructions, source):
+    if image_path and not track_only and _route_exit(instructions, source):
         return
     full_tags = classify(instructions)
     if conditional or full_tags['kind'] == 'conditional_setup':
+        if track_only:
+            return
         _arm_conditional(instructions, full_tags if full_tags['kind'] == 'conditional_setup' else tags,
                          parsed, source, image_path, note, amount_usd)
         return
@@ -358,7 +364,13 @@ def handle_alert_text(
             "note": note or parsed.get("notes_excerpt", ""),
             "amount_usd": amount_usd,
         }
+        posted = posted_premium(instructions if image_path else text)
+        if posted is not None:
+            signal["posted_premium"] = posted
         log.info("[%s] Parsed options alert: %s", source, signal)
+        alert_tracker.observe(signal)
+        if track_only:
+            return
         execute_trade_from_post(signal)
         return
 
@@ -385,4 +397,6 @@ def handle_alert_text(
         "stop_hint": parsed.get("stop_hint"),
     }
     log.info("[%s] Parsed equity alert: %s", source, signal)
+    if track_only:
+        return
     execute_trade_from_post(signal)

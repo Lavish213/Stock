@@ -42,6 +42,7 @@ POSITION_SIZE_SCALE = float(os.getenv("POSITION_SIZE_SCALE", "1.0"))
 # than submit a limit order into that. Expressed as spread / mid, not
 # spread / bid, so a near-zero bid on a dead contract doesn't produce a
 # nonsensical (or divide-by-near-zero) ratio.
+MAX_PREMIUM_OVER_POSTED_PCT = float(os.getenv("MAX_PREMIUM_OVER_POSTED_PCT", "0.05"))
 OPTION_MAX_SPREAD_PCT = float(os.getenv("OPTION_MAX_SPREAD_PCT", "0.50"))
 
 # Same fill-confirmation pattern trade_agent.place_trade uses for equity
@@ -442,6 +443,20 @@ def _finish_option_entry(
         log.warning("Skip options trade: no usable quote for %s (may be transient - not recording as seen).",
                     contract.get("symbol"))
         return False
+
+    posted = signal.get("posted_premium")
+    if valid_positive(posted) and mid_price > float(posted) * (1 + MAX_PREMIUM_OVER_POSTED_PCT) + 1e-9:
+        reason = (f"premium_over_posted: {mid_price:.2f} is more than "
+                  f"{MAX_PREMIUM_OVER_POSTED_PCT:.0%} above her {float(posted):.2f}")
+        log.warning("Skip options trade: %s", reason)
+        if TRADE_MODE in ("paper", "live"):
+            store = HybridStore(duckdb_path=str(DEFAULT_DB), redis_url=os.environ.get("REDIS_URL") or None)
+            store.submit_order(
+                symbol=contract["symbol"], side="buy", qty=0, order_type="limit",
+                limit_price=mid_price, tif="day", venue=TRADE_MODE, status="rejected",
+                meta={"reason": reason, "source": signal.get("source", "discord"), "note": note},
+            )
+        return True
 
     # Price-drift-since-alert, against the underlying (what she actually
     # called), not the option premium itself (which moves on its own

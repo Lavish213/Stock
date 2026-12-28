@@ -217,6 +217,10 @@ def main() -> None:
     if armed_setups.ENABLED:
         # Waits for her conditional setups ("break and hold above X") to confirm.
         specs.append(("armed-setup-loop",armed_setups.run_loop,armed_setups.POLL_SECONDS))
+    from lavish_core.reporting import alert_tracker
+    alert_tracker.activate()
+    if alert_tracker.active():
+        specs.append(("alert-tracker",alert_tracker.run_loop,alert_tracker.POLL_SECONDS))
     has_patreon=bool(os.getenv("PATREON_ACCESS_TOKEN") or all(os.getenv(k) for k in ("PATREON_CLIENT_ID","PATREON_CLIENT_SECRET","PATREON_REFRESH_TOKEN")))
     if has_patreon:
         specs.append(("patreon-poller",patreon_trigger.poll_loop,patreon_trigger.POLL_SECONDS))
@@ -244,7 +248,7 @@ def main() -> None:
     if discord_on:
         log.info("Starting configured Discord listener.")
         discord_listener.run()
-        if not has_patreon and not alert_feed.enabled():
+        if not has_patreon and not alert_feed.enabled() and not email_relay.enabled():
             raise RuntimeError("Only configured alert source stopped")
         log.warning("Discord stopped; remaining configured source continues.")
     # Keep the one-process broker journal and source supervisors alive.

@@ -141,15 +141,20 @@ def run_loop() -> None:
     """Blocking loop - started from run_ingest.py."""
     from lavish_core.db.hybrid_store import HybridStore, DEFAULT_DB
     from lavish_core.trade.broker import get_bars
+    from lavish_core.reporting import alert_tracker
     from lavish_core.trading.trade_handler import execute_trade_from_post
     from lavish_core.utils.alerts import post_discord
     from lavish_core.utils.worker_health import WORKER_HEALTH
+    def fire(sig):
+        alert_tracker.observe(sig)
+        return execute_trade_from_post(sig, conditional_confirmed=True)
+
     while True:
         try:
             store = HybridStore(duckdb_path=str(DEFAULT_DB))
             try:
                 check_armed_setups(store, get_bars=get_bars, notify=post_discord,
-                                   fire=lambda sig: execute_trade_from_post(sig, conditional_confirmed=True))
+                                   fire=fire)
             finally:
                 store.con.close()
         except Exception as exc:

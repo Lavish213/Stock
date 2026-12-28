@@ -122,6 +122,31 @@ def without_page_buttons(text: str) -> str:
     return _PAGE_BUTTONS.sub(" ", text or "")
 
 
+_PREMIUM = r"\$?\s?(\d{1,4}(?:\.\d{1,2})?|\.\d{1,2})"
+_POSTED = (
+    re.compile(rf"{_PREMIUM}\s*(?:a|per|each)\s+(contracts?)\b", re.I),
+    re.compile(rf"\b(?:cheap\s+at|contract\s+is(?:\s+(?:about|around|only))?|paid|filled\s+at|entry(?:\s+at)?|under|less\s+than|premium(?:\s+is)?)\s*{_PREMIUM}(?![\w%])(?!\.\d)", re.I),
+    re.compile(rf"@\s*{_PREMIUM}(?![\w%])", re.I),
+)
+
+
+def posted_premium(text: str) -> Optional[float]:
+    pairs = contracts(text)
+    if len(pairs) != 1:
+        return None
+    strike = next(iter(pairs))[0]
+    remaining = CONTRACT.sub(" option ", text)
+    found = set()
+    for pattern in _POSTED:
+        for m in pattern.finditer(remaining):
+            value = float(m.group(1))
+            if m.lastindex and m.lastindex > 1 and value >= 15 and "." not in m.group(1):
+                value /= 100
+            if 0 < value <= strike * 0.3:
+                found.add(round(value, 4))
+    return found.pop() if len(found) == 1 else None
+
+
 _NOT_A_CALL = re.compile(
     r"\bnot\s+(?:touching|taking|trading|playing|chasing|recommending|in\s+(?:this|it|the))\b"
     r"|\b(?:somebody|someone|some\s+whale|a\s+trader|they)\s+(?:just\s+)?(?:bought|loaded|dropped|put|grabbed)\b"
