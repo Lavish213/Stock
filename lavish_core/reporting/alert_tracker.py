@@ -115,17 +115,14 @@ def update(store, *, resolve: Callable, quote: Callable, market_open: bool, now:
                 continue
             bid = float(price["bid"])
             entered = datetime.fromisoformat(entry_at)
-            sets, values = ["last_bid=?", "peak_bid=greatest(peak_bid,?)"], [bid, bid]
-            if entered.astimezone(NY).date() == today:
-                sets.append("day_bid=?")
-                values.append(bid)
-            if now - entered >= timedelta(hours=1):
-                sets.append("hour_bid=coalesce(hour_bid,?)")
-                values.append(bid)
-            if now - entered >= timedelta(days=5):
-                sets.append("week_bid=coalesce(week_bid,?)")
-                values.append(bid)
-            store.execute(f"UPDATE alert_tracks SET {', '.join(sets)} WHERE id=?", (*values, track_id))
+            held = now - entered
+            store.execute(
+                "UPDATE alert_tracks SET last_bid=?, peak_bid=greatest(peak_bid,?), "
+                "day_bid=CASE WHEN ? THEN ? ELSE day_bid END, "
+                "hour_bid=CASE WHEN ? THEN coalesce(hour_bid,?) ELSE hour_bid END, "
+                "week_bid=CASE WHEN ? THEN coalesce(week_bid,?) ELSE week_bid END WHERE id=?",
+                (bid, bid, entered.astimezone(NY).date() == today, bid, held >= timedelta(hours=1), bid,
+                 held >= timedelta(days=5), bid, track_id))
         except Exception as exc:
             log.warning("Could not update tracked %s alert (%s)", ticker, type(exc).__name__)
 
