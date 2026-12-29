@@ -36,6 +36,10 @@ _FULL_RE = re.compile(
     r"sell\s+(?:(?:the|your|my|our)\s+)?\$?[a-z]{2,5}\s+(?:trade|position)\s+(?:now|for\s+(?:a\s+)?(?:profit|gain|loss))|"
     r"call\s+it\s+a\s+(?:day|week))\b", re.I)
 _OUT_OF_RE = re.compile(r"\b(?i:i['’]?m|i\s+am|we['’]?re|we\s+are)\s+(?i:all\s+)?(?i:out\s+of)\s+\$?[A-Z]{2,5}\b")
+_SELL_NAME_RE = re.compile(r"^\W*(?:[Gg]o\s+ahead\s+and\s+)?(?:SELL|[Ss]ell)\s+\$?[A-Z]{2,5}\b(?!\s+(?:\$?\d|[Cc]all|[Pp]ut|CALL|PUT|[Ss]trike|to\s+open|if|when|once))")
+_LATE_SELL_RE = re.compile(r"\bif\s+you\s+(?:didn['’]?t|haven['’]?t|did\s+not)\s+(?:sell|sold)\b[^.!?]*\byou\s+can\s+sell\s+(?:now|today|at\s+(?:the\s+)?open)\b", re.I)
+_WE_SOLD_RE = re.compile(r"\bwe\s+(?:just\s+)?sold\b(?!\s+(?:yesterday|last|too|at\s+the\s+top|on\s))", re.I)
+_GENERAL_RULE = re.compile(r"\b(?:always|usually|typically|as\s+a\s+rule|normally|in\s+general)\b", re.I)
 _NO_STOP = re.compile(r"\bno\s*$", re.I)
 _NOT_EXITED = re.compile(r"\b(?:not|never|almost|nearly|haven't|hasn't|didn't|wasn't|unless|until|yesterday|last\s+week)\b", re.I)
 _TAKE_PROFITS_RE = re.compile(r"\btake\s+(?:your\s+)?profits?\b", re.I)
@@ -53,13 +57,18 @@ _FRACTION_WORDS = {"half": 0.5, "a quarter": 0.25, "a third": 1 / 3}
 
 def _immediate(sentence: str, match: re.Match) -> bool:
     before, after = sentence[:match.start()], sentence[match.end():]
-    return not _CONDITIONAL_BEFORE.search(before) and not _TRIGGER_AFTER.search(after)
+    return not _GENERAL_RULE.search(before) and not _CONDITIONAL_BEFORE.search(before) and not _TRIGGER_AFTER.search(after)
 
 
 def exit_fraction(text: str) -> Optional[float]:
     """Fraction (0,1] of the position her post says to sell now, else None."""
     found: Optional[float] = None
     for sentence in _SENTENCE.findall(" ".join(with_tickers(text).split()).replace(" . ", ". ")):
+        if _LATE_SELL_RE.search(sentence):
+            return 1.0
+        for m in (*_SELL_NAME_RE.finditer(sentence), *_WE_SOLD_RE.finditer(sentence)):
+            if _immediate(sentence, m) and not re.search(rf"{_PCT}|\b(?:half|quarter|third|some|most)\b", sentence, re.I):
+                return 1.0
         for regex in (_PARTIAL_RE, _PROFIT_PCT_RE):
             for m in regex.finditer(sentence):
                 pct = float(m.group(1))

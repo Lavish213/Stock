@@ -143,10 +143,11 @@ def test_signal_content_cannot_claim_confirmation(monkeypatch, tmp_path):
 def test_alert_handler_arms_instead_of_trading(monkeypatch):
     import lavish_core.trading.alert_handler as ah
     armed = []
-    monkeypatch.setattr(ah, "_arm_conditional", lambda *a, **k: armed.append(a))
+    monkeypatch.setattr(ah, "_arm_conditional", lambda *a, **k: armed.append(a[1]["condition"]))
+    monkeypatch.setattr(ah, "_arm_card", lambda signal, condition, **k: armed.append(condition))
     monkeypatch.setattr(ah, "execute_trade_from_post", lambda sig: pytest.fail("conditional traded immediately"))
     ah.handle_alert_text("If SPY can break and hold above 600, I like the SPY 605C exp 1/16/2027", source="patreon")
-    assert armed and armed[0][1]["condition"] == {"direction": "above", "level": 600.0}
+    assert len(armed) == 1 and armed[0] == {"direction": "above", "level": 600.0}
 
 
 @pytest.mark.parametrize("text", [

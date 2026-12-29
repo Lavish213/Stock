@@ -19,7 +19,7 @@ from lavish_core.utils.alerts import post_discord
 from lavish_core.feeds.research_context import classify, research_source, ResearchJournal
 from lavish_core.reporting import alert_tracker
 from lavish_core.trading.creator_exits import route_exit_post
-from lavish_core.trading.trade_cards import trade_cards
+from lavish_core.trading.trade_cards import has_contract, invalidation, is_dead, trade_cards
 from lavish_core.trading.creator_language import entry_text, entry_trigger, not_a_call, posted_premium, unexplained_level, with_tickers, without_page_buttons
 
 log = get_logger("alert_handler", log_dir="logs")
@@ -248,6 +248,43 @@ def _arm_conditional(instructions, tags, parsed, source, image_path, note, amoun
         store.con.close()
 
 
+def _arm_card(signal, condition, *, track_only) -> None:
+    from lavish_core.db.hybrid_store import HybridStore
+    from lavish_core.trade.broker import get_clock
+    from lavish_core.trading.armed_setups import arm_setup
+    import lavish_core.trading.trade_handler as th
+    if track_only:
+        signal = dict(signal, track_only=True)
+    store = HybridStore(duckdb_path=str(th.DEFAULT_DB))
+    try:
+        arm_setup(store, signal, condition, get_clock=get_clock, notify=post_discord)
+    finally:
+        store.con.close()
+
+
+def _tickers_in(text) -> bool:
+    from lavish_core.trading.trade_cards import _tickers
+    return bool(_tickers(text))
+
+
+def _call_off(tickers, source) -> None:
+    """She said a setup is invalidated: stop waiting for it. Never sells."""
+    from lavish_core.db.hybrid_store import HybridStore
+    from lavish_core.trading.armed_setups import cancel_setups
+    import lavish_core.trading.trade_handler as th
+    store = HybridStore(duckdb_path=str(th.DEFAULT_DB))
+    try:
+        for ticker in tickers:
+            stopped = cancel_setups(store, ticker)
+            held = store.fetchall("SELECT count(*) FROM positions WHERE qty > 0 AND regexp_matches(symbol, ?)", (f"^{ticker}\\d{{6}}[CP]\\d{{8}}$",))[0][0]
+            log.info("[%s] %s setup called off: %d waiting setups stopped", source, ticker, stopped)
+            if stopped or held:
+                post_discord(f"🚫 She called off the {ticker} setup. Stopped waiting on {stopped}."
+                             + (f" You still hold {ticker} options; the normal stops keep running." if held else ""))
+    finally:
+        store.con.close()
+
+
 def _route_cards(text, source, note, amount_usd, track_only) -> bool:
     """Her own "Stock / Strike / Exp" posts. Returns True when the post was one."""
     from datetime import datetime
@@ -268,6 +305,9 @@ def _route_cards(text, source, note, amount_usd, track_only) -> bool:
             "note": note or " ".join((text or "").split())[:200], "amount_usd": amount_usd,
         }
         buy = card["buy"] and len(cards) == 1
+        if card["condition"]:
+            _arm_card(signal, card["condition"], track_only=track_only or not buy)
+            continue
         log.info("[%s] Read her trade post (%s): %s", source, "buy" if buy else "track only", signal)
         alert_tracker.observe(signal)
         if buy and not track_only:
@@ -305,8 +345,23 @@ def handle_alert_text(
         alert_tracker.observe_exit(text)
     if not research_source(source) and not track_only and _route_exit(text, source):
         return
-    if source.startswith("patreon") and not image_path and _route_cards(text, source, note, amount_usd, track_only):
-        return
+    if source.startswith("patreon") and not research_source(source):
+        called_off, rest = invalidation(text)
+        if called_off:
+            _call_off(called_off, source)
+            text = rest if _tickers_in(rest) else f"{called_off[0]} {rest}"
+            if not rest.strip() and not image_path:
+                return
+    if source.startswith("patreon") and not image_path:
+        if _route_cards(text, source, note, amount_usd, track_only):
+            return
+        if is_dead(text):
+            log.info("[%s] Post is about a finished, skipped or called off trade; not opening one", source)
+            return
+        if has_contract(text):
+            log.warning("[%s] Could not read this trade post safely: %r", source, (text or "")[:200])
+            post_discord(f"👀 She posted a trade I couldn't read safely, so I did nothing. Check it: {' '.join((text or '').split())[:300]}")
+            return
     text = entry_text(text)
     tags = classify(text)
     if research_source(source) or tags['kind'] in ('progress_update', 'macro_context', 'flow_context', 'position_management'):

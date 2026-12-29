@@ -46,8 +46,11 @@ def test_money_put_into_a_trade_is_not_a_put_option(verb):
     "Stock: LRCX strike $190 exp Dec 19. Not touching this one",
     "Don't take this trade. Stock: LRCX strike $190 exp Dec 19",
     "I sold my LRCX strike $190 exp Dec 19",
-    "Stock: LRCX strike $190 exp Dec 19 if it breaks $185",
-    "Stock: LRCX strike $190 exp Dec 19 once above $185",
+    "Stock: LRCX strike $190 exp Dec 19 no longer valid",
+    "Stock: LRCX strike $190 exp Dec 19. I like it at $185",
+    "Stock: LRCX strike $190 exp Dec 19. Entry above $185 or above $187",
+    "Stock: LRCX strike $190 call exp Dec 19. Entry below $185",
+    "Stock: LRCX strike $190 exp Dec 19. Wait for confirmation",
     "SNDK SET UP INVALIDATED. Stock: SNDK strike $900 exp Dec 19",
     "Congrats to everyone in LRCX strike $190 exp Dec 19",
     "LRCX strike $190 call and strike $180 put exp Dec 19",
@@ -58,6 +61,9 @@ def test_money_put_into_a_trade_is_not_a_put_option(verb):
     "Stock: LRCX strike $190 exp Feb 20th 2036",
     "Stock: LRCX strike $190 exp Dec 1 2025",
     "see comments",
+    "Stock: LRCX strike $190 exp Dec 19? thoughts",
+    "Stock: LRCX strike $190 calls exp Dec 19 on a breakout",
+    "Tomorrow only. Stock: LRCX strike $190 exp Dec 19. Entry above $185",
 ])
 def test_anything_unclear_is_left_alone(text):
     assert tc.trade_cards(text, today=DAY) == []
@@ -87,6 +93,11 @@ def test_long_dated_and_two_trade_posts_and_review_mode_are_only_tracked():
     assert not _route("SPY TRADE: 676 strike puts . Exp 12/05", track_only=True)[0].called
 
 
+def test_a_trade_for_tomorrow_is_not_bought_today():
+    buy, track = _route("I am giving trades to fulfill tomorrow.\nTrade: (SNOW) Strike $285 Exp Dec 05th 2025")
+    assert not buy.called and track.call_count == 1
+
+
 def test_other_sources_keep_the_normal_reader():
     with patch.object(ah, "trade_cards") as cards:
         _route("Stock: LRCX strike $190 exp Dec 19", source="discord")
@@ -96,3 +107,74 @@ def test_other_sources_keep_the_normal_reader():
 def test_sell_spy_trade_for_a_profit_closes_it():
     assert exit_fraction("Sell spy trade for a profit. Spy reached target .") == 1.0
     assert exit_fraction("When it hits 690 sell spy trade for a profit") is None
+
+
+@pytest.mark.parametrize("words", [
+    "Entry trigger: $185", "Entry above $185", "Break and hold above $185", "Entry trigger: Break $185 and hold above it.",
+    "Enter if the five minute candle closes above $185", "Reclaim the $183-$185 range and hold above this area", "once it breaks $185",
+])
+def test_a_trade_that_waits_is_armed_and_never_bought_now(words):
+    text = f"LRCX SET UP\nStrike $190 calls\nExp 12/19/2025\n{words}\nStop loss $178\nTarget 1: $195\nTarget 2: $200"
+    assert tc.trade_cards(text, today=DAY)[0]["condition"] == {"direction": "above", "level": 185}
+    with patch.object(ah, "_arm_card") as arm:
+        buy, _ = _route(text)
+    assert not buy.called and arm.call_args.args[1]["level"] == 185 and arm.call_args.kwargs["track_only"] is False
+    with patch.object(ah, "_arm_card") as arm:
+        _route("A whale put up $316k\n" + text)
+    assert arm.call_args.kwargs["track_only"] is True
+
+
+def test_a_year_is_not_a_strike():
+    assert tc.trade_cards("LRCX Exp Dec 19 2025 strike 190 call", today=DAY)[0]["strike"] == 190
+
+
+def test_unreadable_trade_tells_the_owner_and_buys_nothing():
+    with patch.object(ah, "post_discord") as note:
+        buy, track = _route("Stock: LRCX strike $190 exp Dec 19. I like it at $185")
+    assert not buy.called and not track.called and "couldn't read" in note.call_args.args[0]
+
+
+@pytest.mark.parametrize("text,tickers,rest", [
+    ("SNDK SET UP INVALIDATED - NEW SET UP NOW.\nStrike $900 exp Dec 19", ["SNDK"], "Strike $900 exp Dec 19"),
+    ("SPY setup is cancelled", ["SPY"], ""),
+    ("Tesla trade is no longer valid", ["TSLA"], ""),
+])
+def test_called_off(text, tickers, rest):
+    got = tc.invalidation(text)
+    assert got[0] == tickers and got[1].strip(" .\n") == rest
+
+
+@pytest.mark.parametrize("text", ["SNDK set up is invalidated below $870", "If it drops the SNDK trade is off", "The SNDK set up is not invalidated"])
+def test_a_rule_about_calling_off_is_not_calling_off(text):
+    assert tc.invalidation(text)[0] == []
+
+
+def test_calling_off_stops_the_waiting_setup_and_arms_the_new_one(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from lavish_core.db.hybrid_store import HybridStore
+    import lavish_core.trade.broker as broker
+    import lavish_core.trading.trade_handler as th
+    monkeypatch.setattr(th, "DEFAULT_DB", tmp_path / "x.duckdb")
+    monkeypatch.setattr(ah, "post_discord", lambda *_: None)
+    monkeypatch.setattr(broker, "get_clock", lambda: {"is_open": True, "next_close": (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat()})
+    _route("SNDK SET UP\nStrike $900 exp Dec 19\nEntry above $885")
+    _route("SNDK SET UP INVALIDATED - NEW SET UP NOW.\nStrike $950 exp Dec 19\nEntry above $930")
+    store = HybridStore(tmp_path / "x.duckdb")
+    assert dict(store.fetchall("SELECT level, status FROM armed_setups")) == {885: "cancelled", 930: "armed"}
+    store.con.close()
+
+
+@pytest.mark.parametrize("text,fraction", [
+    ("Sell Instacart and Take profits today on this one today.", 1.0),
+    ("MSTR printed. If you didn’t sell Friday, you can sell at the open.", 1.0),
+    ("We sold just in time .", 1.0),
+    ("10 cent away from the target, sell 95% and leave the rest remaining", .95),
+    ("Go ahead and sell 90% at the opening and ride the rest.", .9),
+    ("You should always sell 85% and ride the rest out unless it reaches the stop loss.", None),
+    ("Our target is $729.00 then we sell 85% of contracts for profit", None),
+    ("If it runs up before the close, sell it.", None),
+    ("You can sell if you want.", None),
+    ("Sell SPY 685 calls to open", None),
+])
+def test_her_real_sell_posts(text, fraction):
+    assert exit_fraction(text) == fraction

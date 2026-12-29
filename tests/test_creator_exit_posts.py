@@ -14,7 +14,7 @@ META = "META260116C00730000"
 @pytest.mark.parametrize("text,fraction", [
     ("Go ahead and sell 90% at the opening and ride the rest.", 0.9),
     ("10 cent away from the target, sell 95% and leave the rest remaining...", 0.95),
-    ("However, you should always sell 85% and ride the rest out unless it reaches the stop loss.", 0.85),
+    ("However, you should always sell 85% and ride the rest out unless it reaches the stop loss.", None),
     ("Spy is above my second target; take profits at the open and call it a week.", 1.0),
     ("Got you a free bag on a Friday. Take profits.", 0.85),
     ("Trim half here.", 0.5),

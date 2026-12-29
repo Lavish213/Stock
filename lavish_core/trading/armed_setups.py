@@ -89,6 +89,12 @@ def arm_setup(store, signal: Dict[str, Any], condition: Optional[Dict[str, Any]]
     return setup_id
 
 
+def cancel_setups(store, ticker: str) -> int:
+    waiting = store.fetchall("SELECT count(*) FROM armed_setups WHERE ticker=? AND status='armed'", (ticker,))[0][0]
+    store.execute("UPDATE armed_setups SET status='cancelled', detail='called off by the creator' WHERE ticker=? AND status='armed'", (ticker,))
+    return waiting
+
+
 def hold_confirmed(bars: List[Dict[str, Any]], direction: str, level: float, armed_at: datetime) -> bool:
     """HOLD_MINUTES consecutive closed 1-minute bars beyond level, all after arming."""
     if len(bars) < HOLD_MINUTES:
