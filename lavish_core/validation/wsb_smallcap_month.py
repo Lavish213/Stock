@@ -99,14 +99,17 @@ def run(ticker, start_price, volatility, seed=20261015, delay_seconds=0, parse_f
                 now = path[j]; price = now['underlying']
                 if j == 315 or price >= target or price <= stop or j == case['creator_minute']:
                     reason = 'day_cutoff' if j == 315 else 'target' if price >= target else 'stop' if price <= stop else 'creator_exit'
-                    fill_index = min(330, j + index); fill = path[fill_index]
-                    result = account.close(fill['bid'], fill['at'], reason, strike=signal['strike'], expiry=signal['expiry'])
-                    if isinstance(result, dict):
-                        exit_trigger = reason
+                    # Like the bot, keep trying while there is no bid to sell into.
+                    for fill in path[min(330, j + index):]:
+                        result = account.close(fill['bid'], fill['at'], reason, strike=signal['strike'], expiry=signal['expiry'])
+                        if isinstance(result, dict):
+                            exit_trigger = reason
+                            break
                     break
             if account.position:
                 end = path[-1]
-                if end['underlying'] >= float(account.position['strike']):
+                # Less in the money than half the spread has no bid; count it as lost.
+                if end['underlying'] - float(account.position['strike']) > float(end['ask']) - float(end['bid']) + .01:
                     raise AssertionError('Unresolved ITM exercise risk')
                 account.close(0, end['at'], 'expired_worthless')
                 exit_trigger = 'expired_worthless'

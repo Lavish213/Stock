@@ -202,7 +202,8 @@ def _route_exit(text: str, source: str) -> bool:
     return result["handled"]
 
 
-def _arm_conditional(instructions, tags, parsed, source, image_path, note, amount_usd) -> None:
+def _arm_conditional(instructions, tags, parsed, source, image_path, note, amount_usd,
+                     track_only=False) -> None:
     """Her "break and hold above X" setups wait for the market (armed_setups)."""
     if _conditional_blocked(instructions) or _is_perp_or_leveraged(instructions):
         log.info("[%s] Conditional setup not armed: hedged, negated or not an equity option", source)
@@ -224,6 +225,8 @@ def _arm_conditional(instructions, tags, parsed, source, image_path, note, amoun
         "target_hint": parsed.get("target_hint"), "stop_hint": parsed.get("stop_hint"),
         "note": note or parsed.get("notes_excerpt", ""), "amount_usd": amount_usd,
     }
+    if track_only:
+        signal["track_only"] = True
     from lavish_core.db.hybrid_store import HybridStore
     from lavish_core.trade.broker import get_clock
     from lavish_core.trading.armed_setups import arm_setup
@@ -308,10 +311,8 @@ def handle_alert_text(
         return
     full_tags = classify(instructions)
     if conditional or full_tags['kind'] == 'conditional_setup':
-        if track_only:
-            return
         _arm_conditional(instructions, full_tags if full_tags['kind'] == 'conditional_setup' else tags,
-                         parsed, source, image_path, note, amount_usd)
+                         parsed, source, image_path, note, amount_usd, track_only)
         return
     if full_tags['kind'] in ('progress_update', 'macro_context', 'flow_context', 'position_management'):
         return

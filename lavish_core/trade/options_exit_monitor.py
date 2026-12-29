@@ -42,6 +42,7 @@ from typing import Optional, Dict, Any, Callable
 
 from lavish_core.trade.broker import latest_quote, get_clock, get_order, cancel_order, latest_option_quote, place_option_order
 from lavish_core.utils.alerts import post_discord
+from lavish_core.trade.backup_stop import BackupStop, configured_pct
 from lavish_core.trade.exit_state import ExitState
 from lavish_core.db.hybrid_store import DEFAULT_DB
 from lavish_core.trade.broker import get_order_by_client_id
@@ -67,6 +68,9 @@ MARKET_CHECK_SEC = 60.0
 OUR_STOP_LOSS_PCT = float(os.getenv("OPTIONS_OWN_STOP_LOSS_PCT", _PROFILE["stop"]))       # exit if premium down 50%
 OUR_TRAIL_TRIGGER_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_TRIGGER_PCT", _PROFILE["trigger"]))  # start trailing once up 30%
 OUR_TRAIL_DRAWDOWN_PCT = float(os.getenv("OPTIONS_OWN_TRAIL_DRAWDOWN_PCT", _PROFILE["drawdown"]))  # give back at most 20% off the high
+BACKUP_STOP_PCT = configured_pct()  # 0 = off
+if BACKUP_STOP_PCT and OUR_STOP_LOSS_PCT < 1 and BACKUP_STOP_PCT <= OUR_STOP_LOSS_PCT:
+    raise ValueError("OPTIONS_BACKUP_STOP_PCT must be a bigger loss than OPTIONS_OWN_STOP_LOSS_PCT")
 EXPIRY_FORCE_CLOSE_MINUTES = float(os.getenv("OPTIONS_EXPIRY_FORCE_CLOSE_MINUTES", "30"))
 
 # Scale-out, modelled on how the creator manages her own trades: at her
@@ -148,6 +152,20 @@ def _market_open() -> bool:
     except Exception as exc:
         log.warning("Could not read market clock (%s); monitoring as if open", type(exc).__name__)
         return True
+
+
+def _backup_stop(contract_symbol, entry_price, epoch):
+    from lavish_core.trade.broker import BROKER_PROVIDER
+    venue = os.getenv("TRADE_MODE", "paper")
+    if not BACKUP_STOP_PCT or BROKER_PROVIDER != "alpaca" or venue not in ("paper", "live"):
+        return None
+
+    def sync():
+        from lavish_core.trade.reconcile import reconcile_pending_orders
+        reconcile_pending_orders()
+    return BackupStop(contract_symbol, entry_price, epoch, BACKUP_STOP_PCT, db_path=DEFAULT_DB, venue=venue,
+                      submit=place_option_order, cancel=cancel_order, sync=sync, market_open=_market_open,
+                      quote=latest_option_quote, notify=post_discord)
 
 
 def watch_and_exit(
@@ -314,6 +332,41 @@ def watch_and_exit(
             market_open, market_checked = _market_open(), now
         return not market_open
 
+    backup = None
+    try:
+        backup = _backup_stop(contract_symbol, entry_price, exit_state.position_epoch)
+    except Exception as exc:
+        log.error("%s: backup stop unavailable (%s)", contract_symbol, type(exc).__name__)
+        post_discord(f"⚠️ {contract_symbol}: backup stop could not start. The bot's own stop is still running.")
+
+    def _take_backup_fill():
+        """Book what the broker's stop sold. Returns the final result if nothing is left."""
+        nonlocal qty_now, exit_state, pending_trim
+        fill = backup.take_fill() if backup is not None else None
+        if fill is None:
+            return None
+        post_discord(f"🛑 {contract_symbol}: the backup stop sold {fill['qty']} @ {fill['price']:.2f}.")
+        if fill["qty"] >= qty_now:
+            _clear_intent()
+            return _finish({"status": "exited", "reason": "backup_stop", "underlying_price": None,
+                            "option_price": fill["price"], "filled_qty": float(qty_now),
+                            "order": {"id": f"backup:{contract_symbol}:{exit_state.position_epoch}"}, "ledger_recorded": True})
+        qty_now -= fill["qty"]
+        trims.append({"qty": fill["qty"], "price": fill["price"], "reason": "backup_stop"})
+        pending_trim = None
+        exit_state = ExitState(qty_now, db_path=DEFAULT_DB, symbol=contract_symbol,
+                               venue=os.getenv("TRADE_MODE", "paper"), position_epoch=exit_state.position_epoch)
+        return None
+
+    def _ready_to_sell(state):
+        """(ready, final result): the backup stop must be gone before our own sell goes out."""
+        if backup is None or state.pending is not None or state.unknown:
+            return True, None
+        cleared = backup.clear()
+        before = qty_now
+        final = _take_backup_fill()
+        return cleared and final is None and qty_now == before, final
+
     def _start_trim(sell_qty, reason):
         nonlocal pending_trim
         log.info("%s: %s - selling %d of %d contracts, keeping a runner.", contract_symbol, reason, sell_qty, qty_now)
@@ -342,6 +395,13 @@ def watch_and_exit(
             if pending_trim is None and exit_state.pending is None and not exit_state.unknown and _session_closed():
                 time.sleep(POLL_INTERVAL_SEC)
                 continue
+            if backup is not None and latched_reason is None and pending_trim is None:
+                backup.keep(qty_now)
+                final = _take_backup_fill()
+                if final is not None:
+                    if on_exit:
+                        on_exit(final)
+                    return final
             triggered_reason: Optional[str] = latched_reason
             underlying_price = latched_underlying_price if latched_reason else latest_quote(underlying_symbol)
 
@@ -418,7 +478,9 @@ def watch_and_exit(
                     latched_underlying_price = underlying_price
                     if triggered_reason == "her_exit_post":
                         _plan("clear_exit_request")
-                result = _exit(triggered_reason, underlying_price)
+                ready, result = _ready_to_sell(exit_state)
+                if ready:
+                    result = _exit(triggered_reason, underlying_price)
                 if result is not None:
                     if result.get("status") == "exited":
                         _clear_intent()
@@ -430,7 +492,12 @@ def watch_and_exit(
                 # inside _exit(); fall through and retry next iteration.
             elif pending_trim is not None:
                 trim_state, trim_reason = pending_trim
-                result = _exit(trim_reason, underlying_price, state=trim_state)
+                ready, final = _ready_to_sell(trim_state)
+                if final is not None:
+                    if on_exit:
+                        on_exit(final)
+                    return final
+                result = _exit(trim_reason, underlying_price, state=trim_state) if ready else None
                 if result is not None and result.get("status") == "exited":
                     sold = int(result["filled_qty"])
                     qty_now -= sold
@@ -515,7 +582,9 @@ def watch_and_exit(
         latched_reason = "max_hold_timeout"
     while True:
         try:
-            result = _exit(latched_reason or "max_hold_timeout", latched_underlying_price)
+            ready, result = _ready_to_sell(exit_state)
+            if ready:
+                result = _exit(latched_reason or "max_hold_timeout", latched_underlying_price)
             if result is not None:
                 if result.get("status") == "exited":
                     _clear_intent()

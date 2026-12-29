@@ -817,6 +817,9 @@ class TradeAgent:
                         closed.append({"status": "error", "symbol": symbol, "reason": "no usable quote"})
                         continue
                     limit_price = round((quote["bid"] + quote["ask"]) / 2, 2)
+                    from lavish_core.trade.backup_stop import cancel_resting
+                    from lavish_core.trade.broker import cancel_order, get_order_by_client_id
+                    cancel_resting(self.store, symbol, cancel=cancel_order, lookup=get_order_by_client_id)
                     closed.append(place_option_order(symbol, side, abs(qty), order_type="limit",
                                                        limit_price=limit_price))
                 else:

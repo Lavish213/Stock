@@ -4,8 +4,8 @@ Updated December 28, 2026. Work top to bottom. Each phase says who does it and w
 
 ## Phase 1: Clean up GitHub (you, about 20 minutes)
 
-- [ ] Merge PR #48 once its checks are green. It already contains PR #47, so close #47 after.
-- [ ] Merge `claude/alert-tracker` after #48.
+- [x] Merge #47, #48, the tracker, instant email and skip rules (PR #49).
+- [ ] Merge `claude/finish-tools`.
 - [ ] Make the Stock repo private.
 - [ ] Replace the Google API key found in the old history of Lavish-stock and CRAVE.
 - [ ] Archive Lavish-stock. It is an old copy of CRAVE.
@@ -47,7 +47,7 @@ Done when: it runs for 3 days without you touching it.
 - [ ] Start in `TRADE_MODE=dry` with the alert tracker on.
 - [ ] Check the Friday report each week.
 - [ ] Fix any alert it misreads, and add that alert as a test.
-- [ ] Reach 50 finished alerts.
+- [ ] Reach 100 finished alerts. 200 is better: 50 is usually too few to see a real edge.
 - [ ] Write down your pass mark before looking at the result.
 
 Done when: the tracker gives a verdict. If she loses money at real prices, stop here.
@@ -58,10 +58,11 @@ Needed before paper trading:
 
 - [ ] Rerun the simulations on real single-stock option prices from Alpaca (needs paper keys).
 - [ ] Test the reader on her real paid alerts.
-- [ ] Track setups that wait for a price level while in email review mode.
-- [ ] Backup stop held at the broker in case the bot dies. Confirm Alpaca supports it for options first.
-- [ ] Find the cause of the old duplicate-order glitch in the synthetic replay, or show it is gone (`docs/BOT_EVIDENCE_RUBRIC_20261016.md`, R4).
-- [ ] Fix the four broken test tools: `fake_creator`, `production_alert_replay` (makes no trades from the command line), `wsb_smallcap_month` (crashes) and `options_risk_comparison` (timed out at 170 seconds).
+- [x] Track setups that wait for a price level while in email review mode.
+- [x] Backup stop held at the broker (`docs/BACKUP_STOP.md`), off by default.
+- [ ] Prove the backup stop on a paper account.
+- [x] Old duplicate-order glitch: a retried sell was written down twice. Fixed. No extra fill could be reproduced.
+- [x] Fix the broken test tools. `fake_creator` was fine, the other three are fixed.
 
 Useful, not blocking:
 

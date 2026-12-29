@@ -27,7 +27,7 @@ Scores track evidence maturity, not expected returns. Report execution readiness
 | R1 | Authentic authorized source and complete chronology | blocked | No independently verified complete creator feed/replay; inaccessible Instagram/member posts remain outside coverage. |
 | R2 | Faithful instructions including held-position exits | blocked | Unsupported ambiguous instructions are guarded; complete production close/trim coordination remains unfinished. |
 | R3 | Account-bound risk and feasible capital | unverified | Controls exist; intended paper budgets and observed account feasibility are not certified. |
-| R4 | Exactly-once lifecycle and cash/inventory integrity | blocked | Intermittent synthetic replay duplicate-order/extra-fill anomaly remains unexplained; not the resolved Oct14 broker fee concern. |
+| R4 | Exactly-once lifecycle and cash/inventory integrity | blocked | Intermittent synthetic replay duplicate-order/extra-fill anomaly partly explained Dec 28 2026: a sell retried after an outage wrote a second row with the same client id (fixed). No extra fill was reproduced; the original failing trace is not in the repo. Not the resolved Oct14 broker fee concern. |
 | R5 | Durable exit recovery on actual host | blocked | PR28 improves in-process lookup during missing/zero quote; durable trigger intent and actual host recovery remain incomplete. |
 | R6 | Actual monitoring, escalation and secure deployment | unverified | Persistent deployment, actual notification observations and security attestations remain incomplete. |
 | P1 | Authentic executable replay with complete outcomes | blocked | No complete authenticated creator/options dataset; unresolved trades prohibit profitability comparison. |
