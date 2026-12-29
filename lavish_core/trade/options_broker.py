@@ -210,6 +210,10 @@ def place_option_order(
     log.info("[Alpaca options] place_order %s", json.dumps(payload))
     r = SESSION.post(ORDERS_URL, headers=HEADERS, data=json.dumps(payload), timeout=20)
     if r.status_code not in (200, 201):
+        if 400 <= r.status_code < 500:
+            # Alpaca processed and refused the request - no order exists.
+            from lavish_core.trade.broker_errors import BrokerOrderRejected
+            raise BrokerOrderRejected(r.status_code, f"Alpaca options order rejected {r.status_code}: {r.text}")
         raise RuntimeError(f"Alpaca options order error {r.status_code}: {r.text}")
     return r.json()
 

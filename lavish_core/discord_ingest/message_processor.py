@@ -61,9 +61,8 @@ def message_text(message):
     text = '\n'.join(part for part in parts if part)
     if len(text) > 12000:
         raise ValueError('Oversized combined alert')
-    from lavish_core.vision.extract_signal import KNOWN_TICKERS
-    symbols = {word.upper() for word in re.findall(r'\b[A-Za-z]{1,8}\b', text)
-               if word.upper() in KNOWN_TICKERS}
+    from lavish_core.vision.extract_signal import ticker_words
+    symbols = ticker_words(text)
     if len(symbols) > 1:
         raise ValueError('Multiple symbols require separate alerts')
     return text

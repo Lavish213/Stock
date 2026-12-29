@@ -13,6 +13,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from lavish_core.trading.creator_language import entry_trigger, not_a_call
+
 
 def timestamp(value: str) -> datetime:
     result = datetime.fromisoformat(value.replace('Z', '+00:00'))
@@ -92,12 +94,17 @@ def condition_metadata(text: str) -> tuple[dict | None, str | None]:
     unique = {json.dumps(candidate, sort_keys=True): candidate for candidate in candidates}
     if len(unique) > 1:
         return None, 'multiple_conditions_require_review'
-    return next(iter(unique.values()), None), None
+    if unique:
+        return next(iter(unique.values())), None
+    if requires_confirmation(text) or re.search(r'\breclaim\s+(?:the\s+)?\$?\d+(?:\.\d+)?\s*(?:[-–—]|to)\s*\$?\d', text, re.I):
+        return None, None
+    return entry_trigger(text)
 
 
 def classify(text: str) -> dict:
     """Return a review tag, never an execution decision."""
     normalized = ' '.join(text.lower().split())
+    trigger, trigger_error = entry_trigger(normalized)
     runner_update = bool(re.search(
         r'\btake\s+profits\s+and\s+leave\s+(?:a|the)\s+runner\b', normalized))
     reported_weekly_hits = bool(re.search(
@@ -116,6 +123,8 @@ def classify(text: str) -> dict:
         kind = 'progress_update'
     elif reported_weekly_hits or re.search(r'\b(?:at (?:the )?(?:first|second|third|\d+(?:st|nd|rd|th)) target|target (?:hit|reached)|(?:hit|reached) (?:the )?(?:target|second target)|was up|contracts were|current positions|i (?:bought|sold)|realized gain|realized loss|gain screenshot|loss report)\b', normalized):
         kind = 'progress_update'
+    elif (trigger or trigger_error) and not not_a_call(normalized) and not re.search(r'\bwhales?\b', normalized):
+        kind = 'conditional_setup'
     elif re.search(r'\b(?:buy|sell|exit|close)\s+\$?[a-z]{1,6}\s+(?:now|here)\b|\bbto\b', normalized) and not re.search(r'\b(?:if|when|once|tomorrow|break and hold|reclaim.*hold|only above|only below)\b', normalized):
         kind = 'instruction_candidate'
     elif re.search(r'\b(?:cpi|inflation|jobs report|employment situation|payrolls|ppi|fomc|fed|beige book|gdp|jobless claims)\b', normalized):

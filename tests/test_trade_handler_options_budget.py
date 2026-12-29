@@ -7,6 +7,7 @@ from __future__ import annotations
 from datetime import date, timedelta
 from unittest.mock import patch
 import pytest
+from lavish_core.db.hybrid_store import HybridStore
 
 import lavish_core.trading.trade_handler as th
 
@@ -72,16 +73,42 @@ def test_no_contract_found_is_retryable(tmp_path, monkeypatch):
     assert handled is False
 
 
-def test_order_submission_failure_is_retryable(tmp_path, monkeypatch):
+def _submit_with(tmp_path, monkeypatch, error, lookup=None):
     monkeypatch.setattr(th, "TRADE_MODE", "paper")
     monkeypatch.setattr(th, "DEFAULT_DB", tmp_path / "test.duckdb")
     with patch.object(th, "resolve_and_price_contract", return_value=_contract(mid_price=1.50)), \
          patch.object(th, "circuit_breaker_check_ok", return_value=(True, "ok")), \
          patch.object(th, "check_correlation_ok", return_value=(True, "ok")), \
          patch.object(th, "check_pdt_ok", return_value=(True, "ok")), \
-         patch.object(th, "place_option_order", side_effect=RuntimeError("Alpaca 503")):
+         patch.object(th, "get_order_by_client_id", return_value=lookup), \
+         patch.object(th, "post_discord"), \
+         patch.object(th, "place_option_order", side_effect=error):
         handled = th._execute_option_trade(_options_signal(amount_usd=500.0))
+    store = HybridStore(duckdb_path=tmp_path / "test.duckdb")
+    statuses = [r[0] for r in store.fetchall("SELECT status FROM orders WHERE side='buy'")]
+    reservations = store.fetchall("SELECT count(*) FROM risk_reservations")[0][0]
+    return handled, statuses, reservations
+
+
+def test_definitive_broker_rejection_is_retryable_and_releases_reservation(tmp_path, monkeypatch):
+    from lavish_core.trade.broker_errors import BrokerOrderRejected
+    handled, statuses, reservations = _submit_with(
+        tmp_path, monkeypatch, BrokerOrderRejected(403, "insufficient buying power"))
     assert handled is False
+    assert statuses == ["rejected"]
+    assert reservations == 0
+
+
+@pytest.mark.parametrize("error", [RuntimeError("Alpaca options order error 503"), TimeoutError("read timed out")])
+def test_ambiguous_submission_with_no_order_found_is_held_not_retried(tmp_path, monkeypatch, error):
+    # Regression: a timeout/5xx followed by a lookup miss used to be marked
+    # "rejected" with its reservation released and the alert retryable. The
+    # order may exist (lookups can lag), and the retry's minute-bucketed
+    # client_id would not be deduplicated by the broker -> duplicate position.
+    handled, statuses, reservations = _submit_with(tmp_path, monkeypatch, error, lookup=None)
+    assert handled is True
+    assert statuses == ["submission_unknown"]
+    assert reservations == 1
 
 
 def test_confidence_floor_skip_is_terminal_not_retryable(tmp_path, monkeypatch):

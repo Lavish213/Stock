@@ -118,6 +118,12 @@ with a known-broken config.
 
 ## 7. Install and start the systemd service
 
+> **Paper entries stay halted until you qualify.** In `TRADE_MODE=paper` the
+> bot turns its kill switch on at startup unless a valid
+> `data/paper-readiness.json` approval exists. It still watches and exits any
+> open positions. Follow `docs/PAPER_QUALIFICATION_RUNBOOK.md` before you
+> expect it to open trades.
+
 ```bash
 sudo cp deploy/lavish-bot.service /etc/systemd/system/
 sudo systemctl daemon-reload

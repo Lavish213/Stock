@@ -1,3 +1,7 @@
+# NOT the deployment dependency set. The systemd service installs the fully
+# pinned requirements-deploy.txt (see DEPLOY.md); CI uses requirements-validation.txt.
+# This file is a loose, mostly unpinned research/legacy environment - do not
+# deploy from it, and do not collect paper/live evidence on an install made from it.
 # ------------------------
 # LAVISH BOT REQUIREMENTS
 # Wall Street Build

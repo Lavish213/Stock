@@ -17,6 +17,9 @@ from lavish_core.vision.extract_signal import parse_alert, has_hedge_language, H
 from lavish_core.trading.trade_handler import execute_trade_from_post
 from lavish_core.utils.alerts import post_discord
 from lavish_core.feeds.research_context import classify, research_source, ResearchJournal
+from lavish_core.reporting import alert_tracker
+from lavish_core.trading.creator_exits import route_exit_post
+from lavish_core.trading.creator_language import entry_text, entry_trigger, not_a_call, posted_premium, unexplained_level, with_tickers, without_page_buttons
 
 log = get_logger("alert_handler", log_dir="logs")
 
@@ -83,6 +86,8 @@ def _nonactionable(text):
     if any(unicodedata.category(character) == 'Cf' for character in (text or '')):
         return True
     normalized = " ".join((text or "").lower().split())
+    if not_a_call(normalized) or any(entry_trigger(normalized)) or unexplained_level(normalized):
+        return True
     # There is no scheduler or conditional-order contract in this router.
     # A source timestamp proves freshness, not that "tomorrow" means now.
     return "?" in normalized or bool(re.search(
@@ -97,6 +102,28 @@ def _nonactionable(text):
         r"|\b(?:break|reclaim)\b.{0,40}\bhold\b"
         r"|\bonly\s+(?:above|below|over|under)\b"
         r"|\b(?:buy|buying|bto|entry|long)\b.{0,80}\bat\s+\$?\d",
+        normalized))
+
+
+def _conditional_blocked(text) -> bool:
+    """Negation/hedge filter for conditional setups.
+
+    _nonactionable() rejects every if/when/break-and-hold phrase, which is
+    right for immediate entries and wrong for a setup that will wait for the
+    market. This keeps the real refusals: negations, questions, hedges,
+    cancellations and anything scheduled beyond the next session.
+    """
+    if any(unicodedata.category(character) == 'Cf' for character in (text or '')):
+        return True
+    normalized = " ".join((text or "").lower().split())
+    if not_a_call(normalized):
+        return True
+    return "?" in normalized or bool(re.search(
+        r"\b(do not|don't|don’t|never|no entry|no trade|watch only|might|maybe|should i|cancel(?:ed|led)?|"
+        r"ignore|disregard|stay out|was wrong|was a mistake|failed entry|not yet|hold off|skip|"
+        r"next (?:week|month)|later this week|planning to|considering|thinking about)\b"
+        r"|\b(?:not|no(?:\s+longer)?)\s+(?:going\s+to\s+)?(?:buy(?:ing)?|enter(?:ing)?|long)\b"
+        r"|\b(?:avoid|refrain\s+from)\s+(?:buy(?:ing)?|enter(?:ing)?)\b",
         normalized))
 
 
@@ -115,6 +142,7 @@ def _equity_action_from_text(text: str) -> Optional[str]:
     # exist, both are word characters).
     if _nonactionable(text):
         return None
+    text = without_page_buttons(text)
     # This path opens longs or fully closes a verified long. It has no
     # contract for shorts, covers, or source-directed partial quantities.
     # Never turn "trim half" into liquidation of the entire holding.
@@ -163,6 +191,59 @@ def _equity_confidence(parsed: dict, text: str) -> float:
     return round(min(0.99, max(0.0, conf)), 4)
 
 
+def _route_exit(text: str, source: str) -> bool:
+    """Her trim/close posts go to the exit monitors, never to the entry path."""
+    from lavish_core.db.hybrid_store import HybridStore
+    import lavish_core.trading.trade_handler as th
+    result = route_exit_post(text, source, notify=post_discord,
+                             store_factory=lambda: HybridStore(duckdb_path=str(th.DEFAULT_DB)))
+    if result["handled"]:
+        log.info("[%s] Creator exit post: %s %s", source, result["reason"], result["requests"])
+    return result["handled"]
+
+
+def _arm_conditional(instructions, tags, parsed, source, image_path, note, amount_usd) -> None:
+    """Her "break and hold above X" setups wait for the market (armed_setups)."""
+    if _conditional_blocked(instructions) or _is_perp_or_leveraged(instructions):
+        log.info("[%s] Conditional setup not armed: hedged, negated or not an equity option", source)
+        return
+    if parsed.get("field_conflicts") or tags.get("condition_error"):
+        log.info("[%s] Conditional setup not armed: %s", source,
+                 parsed.get("field_conflicts") or tags.get("condition_error"))
+        return
+    if not image_path and parsed.get("ticker_score") != 100:
+        log.info("[%s] Conditional setup not armed: ticker needs an exact match", source)
+        return
+    if re.search(r"\b(stc|sto|btc|sell(?:ing)?|clos(?:e|ing)|exit(?:ing)?|trim(?:ming)?|short(?:ing)?)\b", instructions, re.I):
+        log.info("[%s] Conditional close/short instruction requires review", source)
+        return
+    signal = {
+        "source": source, "action": "BUY", "ticker": parsed.get("ticker"), "side": parsed.get("side"),
+        "strike": parsed.get("strike"), "expiry": parsed.get("expiry"),
+        "confidence": parsed.get("confidence") or DEFAULT_CONFIDENCE,
+        "target_hint": parsed.get("target_hint"), "stop_hint": parsed.get("stop_hint"),
+        "note": note or parsed.get("notes_excerpt", ""), "amount_usd": amount_usd,
+    }
+    from lavish_core.db.hybrid_store import HybridStore
+    from lavish_core.trade.broker import get_clock
+    from lavish_core.trading.armed_setups import arm_setup
+    import lavish_core.trading.trade_handler as th
+    store = HybridStore(duckdb_path=str(th.DEFAULT_DB))
+    try:
+        clock = get_clock
+        if re.search(r"\btomorrow\b", instructions, re.I):
+            # "Tomorrow" while the market is open would otherwise arm for
+            # today's session; refuse that case rather than guess.
+            def clock():
+                c = get_clock()
+                if c.get("is_open"):
+                    raise ValueError("setup is for tomorrow's session")
+                return c
+        arm_setup(store, signal, tags.get("condition"), get_clock=clock, notify=post_discord)
+    finally:
+        store.con.close()
+
+
 def handle_alert_text(
     text: str,
     image_path: Optional[str] = None,
@@ -172,6 +253,7 @@ def handle_alert_text(
     post_id: Optional[str] = None,
     published_at: Optional[str] = None,
     source_url: Optional[str] = None,
+    track_only: bool = False,
 ) -> None:
     """
     Core logic, independent of which source called it: parse an alert
@@ -187,11 +269,18 @@ def handle_alert_text(
         # fails, propagate failure so a durable source can retry safely.
         ResearchJournal(journal_path).record(text=text, source=source, post_id=post_id,
                                             published_at=published_at, source_url=source_url)
+    text = with_tickers(text)
+    if not research_source(source):
+        alert_tracker.observe_exit(text)
+    if not research_source(source) and not track_only and _route_exit(text, source):
+        return
+    text = entry_text(text)
     tags = classify(text)
-    if research_source(source) or tags['kind'] in ('progress_update', 'macro_context', 'conditional_setup', 'flow_context', 'position_management'):
+    if research_source(source) or tags['kind'] in ('progress_update', 'macro_context', 'flow_context', 'position_management'):
         log.info('[%s] Retained/review-only context: %s', source, tags['kind'])
         return
-    if _nonactionable(text):
+    conditional = tags['kind'] == 'conditional_setup' 
+    if (_conditional_blocked(text) if conditional else _nonactionable(text)):
         return
     if amount_usd is not None:
         try:
@@ -215,7 +304,16 @@ def handle_alert_text(
     if image_path and journal_path:
         ResearchJournal(journal_path).record(text=instructions, source=source, post_id=post_id,
                                             published_at=published_at, source_url=source_url)
-    if classify(instructions)['kind'] in ('progress_update', 'macro_context', 'conditional_setup', 'flow_context', 'position_management'):
+    if image_path and not track_only and _route_exit(instructions, source):
+        return
+    full_tags = classify(instructions)
+    if conditional or full_tags['kind'] == 'conditional_setup':
+        if track_only:
+            return
+        _arm_conditional(instructions, full_tags if full_tags['kind'] == 'conditional_setup' else tags,
+                         parsed, source, image_path, note, amount_usd)
+        return
+    if full_tags['kind'] in ('progress_update', 'macro_context', 'flow_context', 'position_management'):
         return
     if _nonactionable(instructions) or _is_perp_or_leveraged(instructions):
         return
@@ -266,7 +364,13 @@ def handle_alert_text(
             "note": note or parsed.get("notes_excerpt", ""),
             "amount_usd": amount_usd,
         }
+        posted = posted_premium(instructions if image_path else text)
+        if posted is not None:
+            signal["posted_premium"] = posted
         log.info("[%s] Parsed options alert: %s", source, signal)
+        alert_tracker.observe(signal)
+        if track_only:
+            return
         execute_trade_from_post(signal)
         return
 
@@ -293,4 +397,6 @@ def handle_alert_text(
         "stop_hint": parsed.get("stop_hint"),
     }
     log.info("[%s] Parsed equity alert: %s", source, signal)
+    if track_only:
+        return
     execute_trade_from_post(signal)

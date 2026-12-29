@@ -31,6 +31,11 @@ def source_config_digest():
     if os.getenv('DISCORD_USER_TOKEN') and os.getenv('DISCORD_INGEST_ACCEPT_TOS_RISK')=='1':
         channels=ids('DISCORD_WATCH_CHANNEL_IDS');authors=ids('DISCORD_WATCH_AUTHOR_IDS');webhooks=ids('DISCORD_WATCH_WEBHOOK_IDS')
         if channels and (authors or webhooks):sources.append({'kind':'discord','channels':channels,'authors':authors,'webhooks':webhooks})
+    try:
+        from lavish_core.feeds import email_relay
+        if email_relay.enabled():sources.append(email_relay.identity_digest(email_relay.settings()))
+    except ValueError:
+        pass
     # The private receiver supports paper/dry only; it is not a live source.
     return hashlib.sha256(json.dumps(sources,sort_keys=True,separators=(',',':')).encode()).hexdigest() if sources else None
 

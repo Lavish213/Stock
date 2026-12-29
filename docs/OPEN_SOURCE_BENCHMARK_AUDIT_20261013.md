@@ -73,6 +73,6 @@ Existing fixture expectations were corrected where they encoded unsafe behavior:
 | Equity native partials / complex ownership | Contradictory terminal partials and uncertain aggregated ownership fail closed. Demonstrate recovery against real bracket/position lifecycle reports before expanding automatic ownership inference |
 | Source-directed option closes | Keep ambiguous closes/trims in review. Require an explicit contract, held quantity and reduce-only semantics before implementing automatic source-directed exits |
 | Full-repository coverage | Raise coverage or explicitly retire unused legacy paths after ownership/scope review. Current core-path coverage does not justify declaring every file verified |
-| Alternative containers | `infra/Dockerfile`, compose and system-requirements files are empty legacy placeholders. The supported deployment is the documented systemd service; no container deployment was claimed or started |
+| Alternative containers | The empty `infra/Dockerfile`, compose and system-requirements placeholders were removed on 2026-12-03. The supported deployment is the documented systemd service; no container deployment was claimed or started |
 
 The grade is not increased by changing strategy rules, enabling trading, resetting the account, bypassing halts or treating synthetic profits as real evidence.

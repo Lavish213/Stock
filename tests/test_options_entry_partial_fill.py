@@ -69,3 +69,49 @@ def test_full_fill_is_not_canceled(tmp_path, monkeypatch):
 
     assert handled is True
     mock_cancel.assert_not_called()  # nothing left to cancel on a full fill
+
+
+def _run_with_polls(tmp_path, monkeypatch, polls):
+    monkeypatch.setattr(th, "TRADE_MODE", "paper")
+    monkeypatch.setattr(th, "DEFAULT_DB", tmp_path / "test.duckdb")
+    with patch.object(th.time, "sleep"), \
+         patch.object(th, "resolve_and_price_contract", return_value=_contract()), \
+         patch.object(th, "circuit_breaker_check_ok", return_value=(True, "ok")), \
+         patch.object(th, "check_correlation_ok", return_value=(True, "ok")), \
+         patch.object(th, "check_pdt_ok", return_value=(True, "ok")), \
+         patch.object(th, "post_discord"), \
+         patch.object(th, "place_option_order",
+                      return_value={"id": "o1", "status": "partially_filled", "filled_qty": "1",
+                                    "filled_avg_price": "1.50"}), \
+         patch.object(th, "broker_get_order", side_effect=polls), \
+         patch.object(th, "broker_cancel_order"), \
+         patch.object(th, "watch_and_exit_async") as mock_watch:
+        handled = th._execute_option_trade(_options_signal())
+    from lavish_core.db.hybrid_store import HybridStore
+    store = HybridStore(duckdb_path=tmp_path / "test.duckdb")
+    return handled, mock_watch, store
+
+
+def test_contracts_filled_during_cancel_are_monitored(tmp_path, monkeypatch):
+    # Regression: the journal and monitor used the pre-cancel fill count, so
+    # a contract that filled while the cancel was in flight had no monitor.
+    still_partial = {"status": "partially_filled", "filled_qty": "1", "filled_avg_price": "1.50"}
+    after_cancel = {"status": "canceled", "filled_qty": "2", "filled_avg_price": "1.55"}
+    polls = [still_partial] * th.OPTIONS_FILL_POLL_ATTEMPTS + [after_cancel]
+    handled, mock_watch, store = _run_with_polls(tmp_path, monkeypatch, polls)
+    assert handled is True
+    assert mock_watch.call_args.kwargs["qty"] == 2
+    fills = store.fetchall("SELECT qty, price FROM fills WHERE side='buy'")
+    assert [(float(q), float(p)) for q, p in fills] == [(2.0, 1.55)]
+    # terminal status -> the reservation was converted, not left dangling
+    assert store.fetchall("SELECT count(*) FROM risk_reservations")[0][0] == 0
+
+
+def test_post_cancel_fill_count_going_backwards_quarantines(tmp_path, monkeypatch):
+    still_partial = {"status": "partially_filled", "filled_qty": "1", "filled_avg_price": "1.50"}
+    impossible = {"status": "canceled", "filled_qty": "0", "filled_avg_price": None}
+    polls = [still_partial] * th.OPTIONS_FILL_POLL_ATTEMPTS + [impossible]
+    handled, mock_watch, store = _run_with_polls(tmp_path, monkeypatch, polls)
+    assert handled is True
+    mock_watch.assert_not_called()
+    assert store.get_kill_switch()[0] is True
