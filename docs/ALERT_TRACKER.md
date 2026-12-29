@@ -22,3 +22,13 @@ It gives no verdict until 50 alerts have finished (`ALERT_TRACKER_MIN_ALERTS`).
 **Price limit**
 
 `MAX_PREMIUM_OVER_POSTED_PCT=0.05` skips a trade when the option already costs more than 5% above her posted price. It only applies when the post states a price, and not to setups that waited for a level.
+
+**Skip rules (off by default)**
+
+`SKIP_RULES=all` skips new option buys that did worst in a study of 944 alerts from other traders in 2023. Or pick some, like `SKIP_RULES=friday,cheap`. Restart the bot after a change.
+
+- `friday`: any Friday entry
+- `late_day`: entries from 2 pm New York time
+- `cheap`: contracts priced under $0.50
+
+They never block a sell. Alerts far above her posted price are already covered by the 5% price limit. The tracker report shows results with and without these rules, even while they are off.

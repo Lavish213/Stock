@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from lavish_core.db.hybrid_store import DEFAULT_DB, HybridStore
+from lavish_core.trading import skip_rules
 from lavish_core.utils.safety import valid_positive
 
 log = logging.getLogger("alert_tracker")
@@ -160,6 +161,11 @@ def summary(store) -> str:
             wins = sum(v > 0 for v in values) / len(values)
             lines.append(f"{name}: {sum(values) / len(values):+.1%} per trade, {wins:.0%} won, {len(values)} trades, range {low:+.1%} to {high:+.1%}.")
     followed = outcomes["Followed her"]
+    kept = [r for r in finished if not skip_rules.skip_reason(
+        r[1], rules=frozenset(skip_rules.RULES), now=datetime.fromisoformat(r[9]))]
+    if kept and len(kept) < len(finished):
+        values = [_result(r[1], r[7] if r[7] is not None else r[5]) for r in kept]
+        lines.append(f"Followed her, with skip rules: {sum(values) / len(values):+.1%} per trade, {len(kept)} of {len(finished)} trades kept.")
     if len(followed) < MIN_ALERTS:
         lines.append(f"Verdict: too early. {len(followed)} of {MIN_ALERTS} finished alerts.")
     else:

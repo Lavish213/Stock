@@ -1,6 +1,7 @@
 # lavish_core/trading/trade_handler.py
 from __future__ import annotations
 import os, json, time, threading, math
+from lavish_core.trading import skip_rules
 from lavish_core.utils.safety import finite_number, valid_positive
 from datetime import date, datetime, timezone, timedelta
 from typing import Dict, Any, Optional
@@ -445,9 +446,11 @@ def _finish_option_entry(
         return False
 
     posted = signal.get("posted_premium")
+    reason = skip_rules.skip_reason(float(mid_price))
     if valid_positive(posted) and mid_price > float(posted) * (1 + MAX_PREMIUM_OVER_POSTED_PCT) + 1e-9:
         reason = (f"premium_over_posted: {mid_price:.2f} is more than "
                   f"{MAX_PREMIUM_OVER_POSTED_PCT:.0%} above her {float(posted):.2f}")
+    if reason:
         log.warning("Skip options trade: %s", reason)
         if TRADE_MODE in ("paper", "live"):
             store = HybridStore(duckdb_path=str(DEFAULT_DB), redis_url=os.environ.get("REDIS_URL") or None)
