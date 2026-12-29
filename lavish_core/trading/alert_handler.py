@@ -304,6 +304,8 @@ def _route_cards(text, source, note, amount_usd, track_only) -> bool:
             "target_hint": card["target_hint"], "stop_hint": card["stop_hint"],
             "note": note or " ".join((text or "").split())[:200], "amount_usd": amount_usd,
         }
+        if card["whale"]:
+            signal["whale"] = True
         buy = card["buy"] and len(cards) == 1
         if card["condition"]:
             _arm_card(signal, card["condition"], track_only=track_only or not buy)

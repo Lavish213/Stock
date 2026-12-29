@@ -178,3 +178,58 @@ def test_calling_off_stops_the_waiting_setup_and_arms_the_new_one(tmp_path, monk
 ])
 def test_her_real_sell_posts(text, fraction):
     assert exit_fraction(text) == fraction
+
+
+def one(text, today=DAY):
+    cards = tc.trade_cards(text, today=today)
+    return (cards[0]["expiry"], cards[0]["buy"]) if len(cards) == 1 else None
+
+
+@pytest.mark.parametrize("text,want", [
+    ("SPY TRADE: $685 call strike Dec 2", ("2025-12-02", True)),
+    ("SPY TRADE: $685 call strike Dec 1", ("2026-12-01", False)),
+    ("SPY TRADE: $685 call strike Jan 16", ("2026-01-16", True)),
+    ("SPY TRADE: $685 call strike Jan 17", ("2026-01-17", False)),
+    ("SPY TRADE: $685 call strike 1/16/26", ("2026-01-16", True)),
+    ("SPY TRADE: $685 call strike 1/16/2026", ("2026-01-16", True)),
+    ("SPY TRADE: $685 call strike 1/16/2036", None),
+    ("SPY TRADE: $685 call strike 12/01/2025", None),
+])
+def test_expiry_edges(text, want):
+    assert one(text) == want
+
+
+@pytest.mark.parametrize("text", [
+    "SPY calls or puts today. $685 strike Dec 5",
+    "Stock: AAA strike $1 Dec 5\nStock: BBB strike $2 Dec 5\nStock: CCC strike $3 Dec 5\nStock: DDD strike $4 Dec 5",
+    "Trade: SPY strike $0 Dec 5",
+])
+def test_too_much_or_too_little_is_left_alone(text):
+    assert tc.trade_cards(text, today=DAY) == []
+
+
+def test_three_trades_are_the_most_one_post_can_hold():
+    text = "Stock: AMD strike $210 Dec 5\nStock: GS strike $820 Dec 5\nStock: ARM strike $130 Dec 5"
+    assert [c["ticker"] for c in tc.trade_cards(text, today=DAY)] == ["AMD", "GS", "ARM"]
+
+
+@pytest.mark.parametrize("text,side", [("Trade: SPY 685c exp Dec 5", "CALL"), ("Trade: SPY 685p exp Dec 5", "PUT")])
+def test_short_contract_form(text, side):
+    assert [(c["side"], c["strike"]) for c in tc.trade_cards(text, today=DAY)] == [(side, 685)]
+
+
+@pytest.mark.parametrize("level,armed", [(342.5, True), (342.4, False), (1027.5, True), (1027.6, False)])
+def test_trigger_must_be_near_the_strike(level, armed):
+    cards = tc.trade_cards(f"Entry trigger: ${level}\nSPY $685 call strike Dec 5", today=DAY)
+    assert bool(cards and cards[0]["condition"]) == armed
+
+
+def test_called_off_names_only_the_setup_on_that_line():
+    assert tc.invalidation("QQQ looks fine\nSNDK SET UP INVALIDATED")[0] == ["SNDK"]
+
+
+def test_bad_whale_setting_stops_the_bot():
+    import subprocess, sys, os
+    run = subprocess.run([sys.executable, "-c", "import lavish_core.trading.trade_cards"], capture_output=True, text=True,
+                         env=dict(os.environ, CREATOR_WHALE_TRADES="maybe"))
+    assert run.returncode != 0 and "CREATOR_WHALE_TRADES must be" in run.stderr

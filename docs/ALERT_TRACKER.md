@@ -12,6 +12,18 @@ For every option alert it logs the price she posted, the real bid and ask when t
 
 It gives no verdict until 100 alerts have finished (`ALERT_TRACKER_MIN_ALERTS`). In simulations, 50 alerts caught a real +10% edge only 8% of the time, 100 caught it 18%, 200 caught it 44% and 400 caught it 77%. "No clear edge yet" often just means not enough alerts.
 
+**Trades in her comments**
+
+Emails that say "See comments" hold no trade. Copy the comment and paste it in:
+
+```
+python -m lavish_core.trading.post_check --track
+```
+
+Paste, press Enter, then Ctrl-D. It prints what the bot would do and logs the trade for the tracker. Leave out `--track` to only look. It never places an order. The price is taken when `run_ingest.py` next reads it, so paste soon after she posts. Posts older than 12 hours are skipped.
+
+The report also shows whale posts and her own trades separately.
+
 **Limits**
 
 - Alerts seen while the market is closed are priced at the next open.

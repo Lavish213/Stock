@@ -94,3 +94,21 @@ def test_alert_handler_never_treats_an_exit_post_as_an_entry(monkeypatch):
     monkeypatch.setattr(ah, "execute_trade_from_post", lambda sig: pytest.fail("entry from exit post"))
     ah.handle_alert_text("SELL SPY 600C 1/16 - take 50% profits", source="patreon")
     assert seen
+
+
+@pytest.mark.parametrize("text,share", [
+    ("Sell half of SPY now", 0.5), ("Sell a quarter of SPY now", 0.25), ("Sell a third of SPY now", 1 / 3),
+    ("Sell 100% of SPY now", 1.0), ("Sell 1% of SPY now", 0.01), ("Sell 0% of SPY now", None), ("Sell 101% of SPY now", None),
+])
+def test_share_sold(text, share):
+    from lavish_core.trading.creator_exits import exit_fraction
+    got = exit_fraction(text)
+    assert got == share if share is None else got == pytest.approx(share)
+
+
+@pytest.mark.parametrize("text,names", [
+    ("Sell SPY", ["SPY"]), ("Sell $SPY", ["SPY"]), ("Sell SPYG", []), ("Sell XSPY", []), ("Sell SPY and QQQ", ["QQQ", "SPY"]),
+])
+def test_only_exact_names_match(text, names):
+    from lavish_core.trading.creator_exits import named_tickers
+    assert sorted(named_tickers(text, ["QQQ", "SPY"])) == names

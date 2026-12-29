@@ -57,3 +57,5 @@ validation/repair/
 # Runtime halt controls and database write-ahead journals
 *.control.json
 *.wal
+data/pasted_posts.*
+lavish_core/data/pasted_posts.*

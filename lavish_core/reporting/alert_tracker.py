@@ -66,7 +66,7 @@ def record(store, signal: Dict[str, Any], *, now: Optional[datetime] = None) -> 
     posted = signal.get("posted_premium")
     store.execute("INSERT INTO alert_tracks(id,dedupe,seen_at,source,ticker,side,strike,expiry,posted,status) "
                   "VALUES (?,?,?,?,?,?,?,?,?,'waiting') ON CONFLICT DO NOTHING",
-                  (track_id, dedupe, now.isoformat(), str(signal.get("source") or ""), ticker, side,
+                  (track_id, dedupe, now.isoformat(), str(signal.get("source") or "") + ("/whale" if signal.get("whale") else ""), ticker, side,
                    float(signal["strike"]), str(signal["expiry"]), float(posted) if valid_positive(posted) else None))
     return track_id
 
@@ -139,7 +139,7 @@ def _interval(values: List[float]) -> tuple:
 
 
 def summary(store) -> str:
-    rows = store.fetchall("SELECT posted,entry_ask,hour_bid,day_bid,week_bid,last_bid,peak_bid,her_exit_bid,status,entry_at "
+    rows = store.fetchall("SELECT posted,entry_ask,hour_bid,day_bid,week_bid,last_bid,peak_bid,her_exit_bid,status,entry_at,source "
                           "FROM alert_tracks WHERE entry_ask IS NOT NULL")
     waiting = store.fetchall("SELECT count(*) FROM alert_tracks WHERE status='waiting'")[0][0]
     missed = store.fetchall("SELECT count(*) FROM alert_tracks WHERE status='no_quote'")[0][0]
@@ -161,6 +161,11 @@ def summary(store) -> str:
             wins = sum(v > 0 for v in values) / len(values)
             lines.append(f"{name}: {sum(values) / len(values):+.1%} per trade, {wins:.0%} won, {len(values)} trades, range {low:+.1%} to {high:+.1%}.")
     followed = outcomes["Followed her"]
+    whale = [str(r[10] or "").endswith("/whale") for r in finished]
+    if any(whale) and not all(whale):
+        for name, flag in (("Whale posts", True), ("Her own trades", False)):
+            values = [v for v, w in zip(followed, whale) if w is flag]
+            lines.append(f"{name}: {sum(values) / len(values):+.1%} per trade, {len(values)} trades.")
     kept = [r for r in finished if not skip_rules.skip_reason(
         r[1], rules=frozenset(skip_rules.RULES), now=datetime.fromisoformat(r[9]))]
     if kept and len(kept) < len(finished):
@@ -230,6 +235,8 @@ def run_loop() -> None:
     posted_on = None
     while True:
         try:
+            from lavish_core.trading import post_check
+            post_check.drain()
             store = _store()
             try:
                 _tick(store)
