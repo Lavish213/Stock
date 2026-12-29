@@ -216,6 +216,8 @@ def execute_trade_from_post(signal: Dict[str, Any], *, conditional_confirmed: bo
         amount_usd(optional), note(optional) }
     """
     signal = dict(signal)
+    if signal.get("track_only"):
+        return
     # Only armed_setups (after the market itself confirmed her trigger) may
     # skip the candle gatekeeper; never trust the flag from signal content.
     signal.pop("_conditional_confirmed", None)

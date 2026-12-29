@@ -73,7 +73,9 @@ def arm_setup(store, signal: Dict[str, Any], condition: Optional[Dict[str, Any]]
         return None
     if expires_at <= _now():
         return None
-    setup_id = hashlib.sha256(f"{ticker}|{side}|{signal['strike']}|{signal['expiry']}".encode()).hexdigest()[:20]
+    watch_only = bool(signal.get("track_only"))
+    key = f"{ticker}|{side}|{signal['strike']}|{signal['expiry']}" + ("|track_only" if watch_only else "")
+    setup_id = hashlib.sha256(key.encode()).hexdigest()[:20]
     payload = {k: v for k, v in signal.items() if not str(k).startswith("_")}
     store.execute(
         "INSERT INTO armed_setups VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
@@ -81,7 +83,8 @@ def arm_setup(store, signal: Dict[str, Any], condition: Optional[Dict[str, Any]]
         "expires_at=excluded.expires_at, status=excluded.status, detail=excluded.detail",
         (setup_id, ticker, side, float(signal["strike"]), str(signal["expiry"]), direction, level,
          json.dumps(payload, default=str), _now().isoformat(), expires_at.isoformat(), "armed", ""))
-    notify(f"🎯 Armed {ticker} {side} ${float(signal['strike']):g} exp {signal['expiry']}: enters only after "
+    notify(f"🎯 {'[watch only] ' if watch_only else ''}Armed {ticker} {side} ${float(signal['strike']):g} exp {signal['expiry']}: "
+           f"{'tracked, never bought,' if watch_only else 'enters only'} after "
            f"{HOLD_MINUTES} one-minute closes {direction} ${level:g}. Expires {expires_at:%Y-%m-%d %H:%M} UTC.")
     return setup_id
 
@@ -102,7 +105,8 @@ def hold_confirmed(bars: List[Dict[str, Any]], direction: str, level: float, arm
 
 
 def check_armed_setups(store, *, get_bars: Callable, fire: Callable[[Dict[str, Any]], Any],
-                       notify: Callable[[str], None], now: Optional[datetime] = None) -> List[Dict[str, Any]]:
+                       notify: Callable[[str], None], now: Optional[datetime] = None,
+                       track: Callable[[Dict[str, Any]], Any] = lambda signal: None) -> List[Dict[str, Any]]:
     from lavish_core.trade.candle_gatekeeper import _validated_bars
     now = now or _now()
     outcomes = []
@@ -126,6 +130,14 @@ def check_armed_setups(store, *, get_bars: Callable, fire: Callable[[Dict[str, A
                       (f"held {direction} {level} through {bars[-1]['t']}", sid))
         signal = json.loads(raw)
         signal["_alert_time_price"] = float(level)
+        if signal.get("track_only"):
+            log.info("Watch only: %s %s held %s %s; tracking it, no order.", ticker, side, direction, level)
+            try:
+                track(signal)
+            except Exception as exc:
+                log.warning("Could not track conditional %s (%s)", ticker, type(exc).__name__)
+            outcomes.append({"id": sid, "status": "tracked"})
+            continue
         log.info("Conditional %s %s confirmed (%d closes %s %s); entering.", ticker, side, HOLD_MINUTES, direction, level)
         notify(f"✅ {ticker} held {direction} ${level:g} for {HOLD_MINUTES} minutes; entering {side} ${strike:g} {expiry}.")
         try:
@@ -154,7 +166,7 @@ def run_loop() -> None:
             store = HybridStore(duckdb_path=str(DEFAULT_DB))
             try:
                 check_armed_setups(store, get_bars=get_bars, notify=post_discord,
-                                   fire=fire)
+                                   fire=fire, track=alert_tracker.observe)
             finally:
                 store.con.close()
         except Exception as exc:

@@ -54,7 +54,7 @@ def test_full_life_of_an_alert(store):
         (1.0, 1.1, 1.4, 1.2, 3.0, 0.5, 3.0, "closed")
     text = at.summary(store)
     assert "Your price vs her price: +10.0%" in text
-    assert "too early. 1 of 50" in text
+    assert "too early. 1 of 100" in text
 
 
 def test_closed_market_alert_is_priced_at_the_next_open(store):
@@ -102,7 +102,8 @@ def test_inactive_by_default_and_track_only_never_trades():
         ah.handle_alert_text(f"TSLA over $435, $440 calls {exp}", source="patreon", track_only=True)
         ah.handle_alert_text("Close the TSLA trade", source="patreon", track_only=True)
         ah.handle_alert_text("BUY TSLA now", source="patreon", track_only=True)
-    trade.assert_not_called(), sell.assert_not_called(), arm.assert_not_called()
+    trade.assert_not_called(), sell.assert_not_called()
+    assert arm.call_count == 1 and arm.call_args.args[-1] is True
     assert seen.call_count == 1
     assert seen.call_args.args[0]["posted_premium"] == 1.2
 

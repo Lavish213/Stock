@@ -152,6 +152,7 @@ def place_option_order(
     limit_price: Optional[float] = None,
     time_in_force: str = "day",
     client_order_id: Optional[str] = None,
+    stop_price: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Submit a single-leg options order. Alpaca doesn't support market orders
@@ -185,6 +186,12 @@ def place_option_order(
         raise ValueError("side must be 'buy' or 'sell'")
     if order_type == "limit" and limit_price is None:
         raise ValueError("limit_price is required for limit orders")
+    if (order_type == "stop") != (stop_price is not None):
+        raise ValueError("stop_price is required for stop orders only")
+    if order_type == "stop":
+        finite_number(stop_price, positive=True)
+        if side != "sell":
+            raise ValueError("Stop orders may only close a position")
 
     # Stable idempotency key, same reasoning as broker_alpaca.place_order:
     # this POST isn't blindly retried, so if it ever does get submitted
@@ -206,6 +213,8 @@ def place_option_order(
     }
     if order_type == "limit":
         payload["limit_price"] = str(limit_price)
+    if order_type == "stop":
+        payload["stop_price"] = str(stop_price)
 
     log.info("[Alpaca options] place_order %s", json.dumps(payload))
     r = SESSION.post(ORDERS_URL, headers=HEADERS, data=json.dumps(payload), timeout=20)

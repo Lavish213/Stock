@@ -3,6 +3,9 @@ from lavish_core.utils.safety import finite_number
 import uuid
 
 QTY_TOLERANCE = 1e-12
+# A sell from before a restart that Alpaca still has no record of after this
+# long never arrived. Give it up and sell again instead of waiting forever.
+LOST_ORDER_SECONDS = 60.0
 
 class ExitState:
     def __init__(self, qty, *, db_path=None, symbol=None, venue="paper", position_epoch=...):
@@ -14,6 +17,7 @@ class ExitState:
         self.baseline_notional = 0.0
         self.adopted = False
         self.retry_client_id = None
+        self.retry_journal_id = None
         from lavish_core.trade.broker import BROKER_PROVIDER
         self.provider = BROKER_PROVIDER
         self.quantity = finite_number(qty, positive=True)
@@ -93,6 +97,12 @@ class ExitState:
                     self.unknown = True
                     self.adopted = True
                     return True
+                if self.retry_journal_id:
+                    # Same order, same client id: reopen its row instead of
+                    # writing the order down twice.
+                    self.journal_id, self.retry_journal_id = self.retry_journal_id, None
+                    store.set_order_status(self.journal_id, "pending_submit")
+                    return True
                 self.journal_id = store.submit_order(self.symbol,"sell",self.remaining,venue=self.venue,status="pending_submit",client_id=self.client_id,meta={"exit_state":True,"position_epoch":self.position_epoch})
                 return True
             finally:
@@ -105,6 +115,16 @@ class ExitState:
                 store.set_order_status(self.journal_id,status)
             finally:
                 store.con.close()
+
+    def _journal_age(self):
+        from lavish_core.trade.reconcile import _age_seconds
+        store = self._store()
+        try:
+            row = store.fetchall("SELECT ts, (SELECT count(*) FROM fills WHERE order_id=orders.id) FROM orders WHERE id=?",
+                                 (self.journal_id,))
+        finally:
+            store.con.close()
+        return _age_seconds(row[0][0]) or 0.0 if row and not row[0][1] else 0.0
 
     def _verify_identity(self, order, expected_id=None):
         if (not isinstance(order, dict) or not order.get('id')
@@ -200,9 +220,17 @@ class ExitState:
             except Exception:
                 return None
             if remote is None:
-                if self.adopted or self.provider == "tradier":
+                if self.provider == "tradier":
+                    return None
+                if self.adopted:
+                    if self._journal_age() < LOST_ORDER_SECONDS:
+                        return None
+                    self._journal_status("rejected")
+                    self.journal_id = self.client_id = None
+                    self.unknown = self.adopted = False
                     return None
                 self._journal_status("rejected")
+                self.retry_journal_id = self.journal_id
                 self.journal_id = None
                 self.retry_client_id = self.client_id
                 self.unknown = False

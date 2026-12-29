@@ -116,7 +116,7 @@ def replay(output, days=365, initial=1000, seed=20261015, scenario_offset=0,
     with offline(), ExitStack() as stack:
         from lavish_core.trading import alert_handler as ah, trade_handler as th
         from lavish_core.trade import options_broker as ob, options_exit_monitor as em
-        from lavish_core.trade import broker, circuit_breaker as cb, pdt_guard as pdt, candle_gatekeeper as gk, reconcile as rec
+        from lavish_core.trade import broker, circuit_breaker as cb, pdt_guard as pdt, candle_gatekeeper as gk, reconcile as rec, entry_rules as er
         from lavish_core.db import hybrid_store as hs
         from lavish_core.feeds import alert_feed as feed
         logging.disable(logging.CRITICAL)
@@ -128,7 +128,7 @@ def replay(output, days=365, initial=1000, seed=20261015, scenario_offset=0,
         from lavish_core.vision import extract_signal as parser
         for module in (th,em,pdt,parser):
             if hasattr(module,'date'):setv(module,'date',SimDate)
-        for module in (th,em,gk,rec,parser):setv(module,'datetime',SimDatetime)
+        for module in (th,em,gk,rec,parser,er):setv(module,'datetime',SimDatetime)
         for module in (th,em,gk,cb):setv(module,'time',simtime)
         setv(hs,'_utcnow',lambda:clock.now)
         setv(th,'TRADE_MODE','paper')

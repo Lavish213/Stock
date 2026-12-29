@@ -19,7 +19,7 @@ log = logging.getLogger("alert_tracker")
 
 NY = ZoneInfo("America/New_York")
 POLL_SECONDS = float(os.getenv("ALERT_TRACKER_POLL_SECONDS", "60"))
-MIN_ALERTS = int(os.getenv("ALERT_TRACKER_MIN_ALERTS", "50"))
+MIN_ALERTS = int(os.getenv("ALERT_TRACKER_MIN_ALERTS", "100"))
 FEE_PER_SHARE = 0.0065
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS alert_tracks (id TEXT PRIMARY KEY, dedupe TEXT UNIQUE, seen_at TEXT, source TEXT, "

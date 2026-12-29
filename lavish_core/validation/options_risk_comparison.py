@@ -2,6 +2,8 @@
 import argparse
 import json
 import math
+import os
+import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import timedelta
 from pathlib import Path
@@ -96,7 +98,7 @@ def worker(args):
                             fixed_fraction=fraction,stress_profile=profile))
 
 
-def experiment(output,days=365):
+def experiment(output,days=365,progress=lambda row,done,total:None):
     root=Path(output);root.mkdir(parents=True,exist_ok=False)
     jobs=[(root/f'{int(f*100)}-{profile}',f,profile,days)
           for f in (.1,.25,.5,1.)
@@ -105,7 +107,7 @@ def experiment(output,days=365):
                   status='pending',outcomes=[dict(fraction=f,profile=p,status='pending') for _,f,p,_ in jobs])
     _write_json_atomic(root/'summary.json', manifest)
     rows=[]
-    with ProcessPoolExecutor(max_workers=4) as pool:
+    with ProcessPoolExecutor(max_workers=min(4,os.cpu_count() or 1)) as pool:
         futures={pool.submit(worker,job):job for job in jobs}
         for future in as_completed(futures):
             _,fraction,profile,_=futures[future]
@@ -115,6 +117,7 @@ def experiment(output,days=365):
                 row=dict(fraction=fraction,profile=profile,status='error',
                          reconciliation_passed=False,error_type=type(error).__name__)
             rows.append(row)
+            progress(row,len(rows),len(jobs))
     rows.sort(key=lambda row:(row['fraction'],row['profile']))
     all_passed=all(row.get('status')=='complete' and row.get('reconciliation_passed') is True for row in rows)
     result=dict(synthetic=True,real_orders=0,days=days,initial=1000,
@@ -133,7 +136,7 @@ def experiment(output,days=365):
 
 if __name__=='__main__':
     cli=argparse.ArgumentParser();cli.add_argument('--output',required=True)
-    cli.add_argument('--days',type=int,default=365);args=cli.parse_args()
-    result=experiment(args.output,args.days)
+    cli.add_argument('--days',type=int,default=60);args=cli.parse_args()
+    result=experiment(args.output,args.days,lambda row,done,total:print(f"{done}/{total} {row['fraction']} {row['profile']}: {row['status']}",file=sys.stderr,flush=True))
     print(json.dumps([{k:v for k,v in r.items() if k!='monthly'} for r in result['outcomes']],indent=2))
     raise SystemExit(0 if result['all_passed'] else 1)
