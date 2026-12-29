@@ -19,6 +19,7 @@ from lavish_core.utils.alerts import post_discord
 from lavish_core.feeds.research_context import classify, research_source, ResearchJournal
 from lavish_core.reporting import alert_tracker
 from lavish_core.trading.creator_exits import route_exit_post
+from lavish_core.trading.trade_cards import trade_cards
 from lavish_core.trading.creator_language import entry_text, entry_trigger, not_a_call, posted_premium, unexplained_level, with_tickers, without_page_buttons
 
 log = get_logger("alert_handler", log_dir="logs")
@@ -247,6 +248,33 @@ def _arm_conditional(instructions, tags, parsed, source, image_path, note, amoun
         store.con.close()
 
 
+def _route_cards(text, source, note, amount_usd, track_only) -> bool:
+    """Her own "Stock / Strike / Exp" posts. Returns True when the post was one."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    if any(unicodedata.category(c) == "Cf" for c in text or "") or _is_perp_or_leveraged(text):
+        return False
+    if amount_usd is not None:
+        try:
+            finite_number(amount_usd, positive=True)
+        except ValueError:
+            return False
+    cards = trade_cards(text, today=datetime.now(ZoneInfo("America/New_York")).date())
+    for card in cards:
+        signal = {
+            "source": source, "action": "BUY", "ticker": card["ticker"], "side": card["side"], "strike": card["strike"],
+            "expiry": card["expiry"], "confidence": 0.85 if card["side_stated"] else 0.75,
+            "target_hint": card["target_hint"], "stop_hint": card["stop_hint"],
+            "note": note or " ".join((text or "").split())[:200], "amount_usd": amount_usd,
+        }
+        buy = card["buy"] and len(cards) == 1
+        log.info("[%s] Read her trade post (%s): %s", source, "buy" if buy else "track only", signal)
+        alert_tracker.observe(signal)
+        if buy and not track_only:
+            execute_trade_from_post(signal)
+    return bool(cards)
+
+
 def handle_alert_text(
     text: str,
     image_path: Optional[str] = None,
@@ -276,6 +304,8 @@ def handle_alert_text(
     if not research_source(source):
         alert_tracker.observe_exit(text)
     if not research_source(source) and not track_only and _route_exit(text, source):
+        return
+    if source.startswith("patreon") and not image_path and _route_cards(text, source, note, amount_usd, track_only):
         return
     text = entry_text(text)
     tags = classify(text)

@@ -33,6 +33,7 @@ _FULL_RE = re.compile(
     r"\b(?:stc|sell\s+to\s+close|sell\s+(?:it\s+)?(?:all|everything)|close\s+(?:it|out|(?:the|your|my|our)\s+(?:\$?[A-Z]{1,5}\s+)?(?:trade|position|calls?|puts?|contracts?))|"
     r"exit\s+(?:the\s+)?(?:trade|position|now)|stopped\s+out|stop(?:\s+loss)?\s+(?:was\s+|got\s+|is\s+|just\s+)?(?:hit|triggered)|hit\s+(?:our|my|the|your)\s+stop(?:\s+loss)?|cut\s+(?:it|the\s+trade)|"
     r"(?:trade|position)\s+(?:is\s+)?closed(?!\s+(?:green|red|up|down|higher|lower|flat|at\b))|"
+    r"sell\s+(?:(?:the|your|my|our)\s+)?\$?[a-z]{2,5}\s+(?:trade|position)\s+(?:now|for\s+(?:a\s+)?(?:profit|gain|loss))|"
     r"call\s+it\s+a\s+(?:day|week))\b", re.I)
 _OUT_OF_RE = re.compile(r"\b(?i:i['’]?m|i\s+am|we['’]?re|we\s+are)\s+(?i:all\s+)?(?i:out\s+of)\s+\$?[A-Z]{2,5}\b")
 _NO_STOP = re.compile(r"\bno\s*$", re.I)

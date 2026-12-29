@@ -22,7 +22,7 @@ This decides whether the project can work at all.
 - [ ] Turn on IMAP and make a Gmail filter with the label `lavish-alerts`.
 - [ ] Fill in the `EMAIL_RELAY_` lines in `.env`. Keep `EMAIL_RELAY_EXECUTE=false`.
 - [ ] Run `python -m lavish_core.feeds.email_relay --check 5 --env-file .env`.
-- [ ] Confirm the emails show the full trade: ticker, strike, expiry.
+- [x] Confirm the emails show the full trade. They don't since August 2026: they say "See comments" (`docs/HER_REAL_POSTS_20261228.md`).
 - [ ] If they are cut off, pick another route. The signed alert feed is already built (`docs/SIGNED_ALERT_FEED.md`).
 - [ ] Collect 20 or more of her real paid alerts to test the reader against.
 
